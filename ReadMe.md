@@ -1,12 +1,14 @@
-# MODALAI - OpenVINS
+# VultureAI — Tupi VINS
 
-[![ROS 1 Workflow](https://github.com/rpng/open_vins/actions/workflows/build_ros1.yml/badge.svg)](https://github.com/rpng/open_vins/actions/workflows/build_ros1.yml)
-[![ROS 2 Workflow](https://github.com/rpng/open_vins/actions/workflows/build_ros2.yml/badge.svg)](https://github.com/rpng/open_vins/actions/workflows/build_ros2.yml)
-[![ROS Free Workflow](https://github.com/rpng/open_vins/actions/workflows/build.yml/badge.svg)](https://github.com/rpng/open_vins/actions/workflows/build.yml)
+> *Flip the script, the grasshopper time has come and I crossed the rubicon to defend freedom of thought and privacy. Do the evolution!*
+>
+> — VultureAI
 
-Welcome to the OpenVINS project!
-The OpenVINS project houses some core computer vision code along with a state-of-the art filter-based visual-inertial
-estimator. The core filter is an [Extended Kalman filter](https://en.wikipedia.org/wiki/Extended_Kalman_filter) which
+[![Host math and calibration](https://github.com/VultureAI-LA/tupi_vins/actions/workflows/host-math.yml/badge.svg)](https://github.com/VultureAI-LA/tupi_vins/actions/workflows/host-math.yml)
+
+Tupi VINS is [VultureAI](https://github.com/VultureAI-LA)'s visual-inertial navigation system.
+It is built on [OpenVINS](https://github.com/rpng/open_vins), which houses core computer vision code along with a
+state-of-the-art filter-based visual-inertial estimator. The core filter is an [Extended Kalman filter](https://en.wikipedia.org/wiki/Extended_Kalman_filter) which
 fuses inertial information with sparse visual feature tracks. These visual feature tracks are fused leveraging
 the [Multi-State Constraint Kalman Filter (MSCKF)](https://ieeexplore.ieee.org/document/4209642) sliding window
 formulation which allows for 3D features to update the state estimate without directly estimating the feature states in
@@ -14,12 +16,13 @@ the filter. Inspired by graph-based optimization systems, the included filter ha
 covariance management with a proper type-based state system. Please take a look at the feature list below for full
 details on what the system supports.
 
-* Github project page - https://github.com/rpng/open_vins
-* Documentation - https://docs.openvins.com/
+* Project page - https://github.com/VultureAI-LA/tupi_vins
+* Upstream OpenVINS - https://github.com/rpng/open_vins
+* OpenVINS documentation - https://docs.openvins.com/
 * Getting started guide - https://docs.openvins.com/getting-started.html
 * Publication reference - https://pgeneva.com/downloads/papers/Geneva2020ICRA.pdf
 
-## News / Events
+## OpenVINS News / Events
 
 * **May 11, 2023** - Inertial intrinsic support released as part of v2.7 along with a few bug fixes and improvements to stereo KLT tracking. Please check out the [release page](https://github.com/rpng/open_vins/releases/tag/v2.7) for details.
 * **April 15, 2023** - Minor update to v2.6.3 to support incremental feature triangulation of active features for downstream applications, faster zero-velocity update, small bug fixes, some example realsense configurations, and cached fast state prediction. Please check out the [release page](https://github.com/rpng/open_vins/releases/tag/v2.6.3) for details.
@@ -94,10 +97,10 @@ details on what the system supports.
 * Out of the box evaluation on EuRocMav, TUM-VI, UZH-FPV, KAIST Urban and other VIO datasets
 * Extensive evaluation suite (ATE, RPE, NEES, RMSE, etc..)
 
-## Extensions by Joao Leonardo Silva Cotta and ModalAI
+## VultureAI Extensions
 
-This repository extends [OpenVINS](https://github.com/rpng/open_vins) with work by
-**Joao Leonardo Silva Cotta, PhD** at [ModalAI](https://www.modalai.com/), from May 2025 (`159cd51`) onward.
+Tupi VINS extends [OpenVINS](https://github.com/rpng/open_vins) with VultureAI's work by
+**Joao Leonardo Silva Cotta, PhD**, from May 2025 (`159cd51`) onward.
 The extensions target estimators that run on real vehicles: unsynchronized multi-camera rigs, rolling-shutter sensors, imperfect calibration and limited compute.
 Throughout, the filter stays consistent and every change is testable.
 The OpenCL tracker was developed together with Kyle T.
@@ -114,7 +117,7 @@ Each item below cites its commits.
 * **A hardened filter core.**
   Propagation and updates are atomic with rollback, inputs are validated instead of exiting the process, process noise is continuous-time, and numerics stay IEEE-safe under `-ffast-math`.
 * **Targetless self-calibration** with [ov_zcalib](ov_zcalib/README.md), and **[zstudio](zstudio/README.md)**, a complete inspection tool for VINS.
-* **GPU feature tracking** (TrackOCL). It builds wherever libmodal-flow is available, including on desktop OpenCL through an in-tree harness.
+* **GPU feature tracking on any OpenCL device.** [LibreTrackCL](#feature-tracking-libretrackcl-open-source-opencl), VultureAI's open-source tracker, runs on any OpenCL 1.2 GPU with no vendor library, starts each track from a gyro prediction and checks it forward and backward. TrackOCL runs wherever libmodal-flow is available.
 * **Reproducible validation.** Host CI runs about 116 regression tests on every pull request, plus extended VINS and calibration cases.
 
 ### Initialization (ov_init)
@@ -203,10 +206,79 @@ Each item below cites its commits.
   The simulator models per-camera phase offsets, time offsets and readouts.
   ROS-free RMSE/NEES harnesses, and observation replay through the same ingest path as images.
 
+### Feature tracking: LibreTrackCL (open-source OpenCL)
+
+LibreTrackCL is VultureAI's open-source GPU feature tracker (`0835f81`, `dbb758e`, `7eb0498`, `9f7fb03`, `03ac85c`).
+It runs pyramidal Lucas-Kanade on any OpenCL 1.2 device: Apple GPUs, Qualcomm Adreno (VOXL), Intel, NVIDIA, AMD, or a CPU through PoCL.
+
+**Where it came from.** The GPU tracker this codebase inherited, TrackOCL, runs only on libmodal-flow, a vendor library that ships for VOXL.
+LibreTrackCL (*libre*: free and open, in the spirit of VultureAI's motto) removes that dependency.
+It builds on any OpenCL device with nothing extra to install, because its kernels are compiled from source when the tracker starts.
+The aim was to match OpenCV's KLT point for point, then do better where OpenCV fails.
+Its iteration is `cv::calcOpticalFlowPyrLK`'s, and its work is laid out like OpenCV's own OpenCL kernel (`pyrlk.cl`).
+Unlike OpenCV's OpenCL path, every sub-pixel sample is an exact float bilinear interpolation, never the texture unit's fixed-point filtering, so a track converges to the same position on every device.
+
+**How a frame flows through it.** LibreTrackCL takes over only TrackKLT's image work; detection, RANSAC and the feature database remain TrackKLT's own.
+
+1. TrackKLT equalizes the image (`histogram_method`), as before.
+2. **Pyramid** (on the device): the frame's image pyramid is built and kept on the device.
+3. **Gyro prediction**: each track's start is moved by the rotation the gyroscope measured since the last frame, through the current camera–IMU rotation and, once the filter is initialized, its gyro bias. Fast turns then stay within the pyramid's reach.
+4. **Lucas-Kanade** (on the device): every point, through every pyramid level down to `libretrackcl_finest_level`, plus the backward pass, in one dispatch.
+5. **Forward-backward check** (on the device): each track is followed back from where it landed and must return within `libretrackcl_max_fb_error` pixels. This drops wrong tracks that OpenCV reports as found.
+6. Back in TrackKLT: RANSAC, new FAST features on the full-resolution image, and the feature database.
+
+With `libretrackcl_photometric: true`, a window also solves for a gain and a bias where its brightness changed significantly, for input that is not histogram-equalized.
+
+**Results** on an Apple A18 Pro against OpenCV 5.1 (synthetic images with exact ground truth; details in [docs/libretrackcl.md](docs/libretrackcl.md)):
+
+| Case | LibreTrackCL | OpenCV |
+|---|---|---|
+| Sub-pixel shift, median error | 0.0105 px | 0.0108 px |
+| 43 px shift, wrong tracks reported as found | 8 | 89 |
+| Exposure change (gain 1.35, +18 levels), with gain/bias | 180 correct, 0 wrong | 0 correct, 54 wrong |
+
+Under a 200 px camera rotation with a 3-level pyramid, gyro prediction keeps all 123 tracks; without it, none survive.
+On macOS, OpenCL runs over Metal at about 1–2 ms per submission, so there the CPU tracker is faster; the GPU path is for platforms whose CPU is the bottleneck.
+
+**Selecting it.**
+
+```yaml
+use_gpu: true
+gpu_tracker: auto                  # auto, libretrackcl or modal_flow
+libretrackcl_gyro_prediction: true # false: tracks start from their last position, as in TrackKLT
+libretrackcl_max_fb_error: 2.0     # px, the RANSAC threshold that follows; 0 disables the check
+libretrackcl_finest_level: 0       # 1 skips full resolution: faster, less precise
+libretrackcl_photometric: false    # true for input without histogram equalization
+```
+
+With `use_gpu: true`, the estimator takes the first of:
+
+1. TrackOCL, when the build has libmodal-flow and `gpu_tracker` is not `libretrackcl`;
+2. LibreTrackCL, when the build has OpenCL, `gpu_tracker` is not `modal_flow`, and a device builds the kernels;
+3. TrackKLT, with a warning.
+
+`$LIBRETRACKCL_DEVICE` picks a device by a substring of its name; by default the first GPU is used.
+If the device fails during a run, tracking continues on the CPU.
+With gyro prediction off, the tracker is not fed the gyro at all.
+In zstudio, the VIO page's **Tracker** choice offers LibreTrackCL, with a **Predict tracks from the gyro** checkbox.
+
+**Building it.** `OV_LIBRETRACKCL` (CMake cache or environment variable) selects it:
+
+| Value | Effect |
+|---|---|
+| `AUTO` (default) | built whenever OpenCL headers and an ICD loader are found |
+| `ON` | the configure step fails without them |
+| `OFF` | never built |
+
+macOS ships OpenCL; on Debian/Ubuntu, install `opencl-headers` and `ocl-icd-opencl-dev`, plus a GPU driver or PoCL.
+It extends TrackKLT, so a `DISABLE_TRACK_KLT` build has none.
+`ov_msckf_replay --capabilities` lists `"libretrackcl"` and the device when one builds the kernels.
+With `OV_CORE_BUILD_TESTS=ON`, `test_libretrackcl` (the library against ground truth and OpenCV) and `test_track_librecl` (gyro prediction end to end) are built; both skip when there is no device.
+
 ### Feature tracking: OpenCL tracker (TrackOCL)
 
-* **TrackOCL** — a GPU KLT tracker on libmodal-flow, enabled with `use_gpu: true`.
-  Without libmodal-flow, `use_gpu` falls back to TrackKLT. `DISABLE_TRACK_KLT` (`71f7c00`) removes the OpenCV video dependency.
+* **TrackOCL** — a GPU KLT tracker on libmodal-flow, enabled with `use_gpu: true` (`gpu_tracker: auto` or `modal_flow`).
+  Without libmodal-flow, `use_gpu` selects LibreTrackCL, or TrackKLT when no OpenCL device works. `DISABLE_TRACK_KLT` (`71f7c00`) removes the OpenCV video dependency.
 * **Per-camera masks** (`d165fb8`). Masks apply through detection, temporal tracking and stereo. This fixes the right camera previously using the left camera's mask.
 * **Builds anywhere.** TrackOCL builds automatically whenever libmodal-flow is available: as an installed library (VOXL), or from its source tree through an in-tree host harness, on any architecture and any OpenCL ≥ 2.0 platform. Set `OV_MODAL_FLOW=AUTO|ON|OFF`; see [docs/opencl-host-harness.md](docs/opencl-host-harness.md).
 * **Stereo front end** (`e1fa8f2`, `649a990`, `f20e3ca`, `cd8e5dc`, `a208801`, `739f5fc`):
@@ -229,7 +301,14 @@ Each item below cites its commits.
 | Key | Default | Notes |
 |---|---|---|
 | `prop_window`, `zupt_prop_window` | 0.10 | required |
-| `use_gpu` | false | required; selects TrackOCL |
+| `use_gpu` | false | required; selects a GPU tracker (see `gpu_tracker`) |
+| `gpu_tracker` | auto | `auto` (TrackOCL if built, else LibreTrackCL), `libretrackcl` or `modal_flow` |
+| `libretrackcl_gyro_prediction` | true | LibreTrackCL starts tracks from the gyro-predicted position |
+| `libretrackcl_max_fb_error` | 2.0 (px) | LibreTrackCL forward-backward check; 0 disables it |
+| `libretrackcl_finest_level` | 0 | finest pyramid level tracked; 1 skips full resolution (faster, less precise) |
+| `libretrackcl_photometric` | false | per-window gain and bias, for input without histogram equalization |
+| `zupt_still_window`, `zupt_still_max_gyro_std`, `zupt_still_max_accel_std` | 0 (off), 0.02, 0.1 | sustained IMU stillness counts as zero velocity (on in the d455 preset) |
+| `init_static_max_gyro_std` | −1 (off) | a static start must not be turning: the angular rate, averaged over 0.25 s, may vary by at most this [rad/s]; hand tremor does not count (0.01 in the d455 preset) |
 | `async_ring_size`, `async_guard`, `async_stale_factor` | 16, 0.002, 1.5 | asynchronous ingest |
 | `epoch_mode` | on for unsynchronized multi-camera rigs | stochastic exposure ownership |
 | `max_epoch_clones` | 64 | epoch window bound (sized from `camN_fps`) |
@@ -282,7 +361,23 @@ zstudio                                   # or: zstudio --open /path/log0005
   `ON` requires it, `OFF` skips it; `OV_MODAL_FLOW_SOURCE_DIR` names a
   specific source tree.
 
-## Codebase Extensions
+**Build options** (CMake cache entries, `-DNAME=VALUE`):
+
+| Option | Default | Effect |
+|---|---|---|
+| `ENABLE_ROS` | ON | build the ROS 1 / ROS 2 nodes when ROS is found |
+| `OV_BUILD_CALIB` | OFF | build ov_zcalib, the targetless calibrator |
+| `OV_BUILD_ZSTUDIO` | OFF | build and install zstudio |
+| `ZSTUDIO_STANDALONE` | OFF | install zstudio without a ROS build system |
+| `ZSTUDIO_INSTALL_PYTHON_DEPS` | ON | pip-install zstudio's missing Python requirements at install time |
+| `OV_LIBRETRACKCL` | AUTO | the LibreTrackCL OpenCL tracker: `AUTO`, `ON` or `OFF` (see [LibreTrackCL](#feature-tracking-libretrackcl-open-source-opencl)) |
+| `OV_MODAL_FLOW` | AUTO | TrackOCL on libmodal-flow: `AUTO`, `ON` or `OFF` |
+| `DISABLE_TRACK_KLT` | OFF | drop TrackKLT (and with it LibreTrackCL) and OpenCV's video module |
+| `BUILD_OV_EVAL` | OFF | build the ov_eval evaluation tools |
+| `OV_CORE_BUILD_TESTS`, `OV_INIT_BUILD_TESTS`, `OV_MSCKF_BUILD_TESTS` | OFF | unit and regression tests (`ctest`) |
+| `OV_ZCALIB_BUILD_TESTS` | ON | ov_zcalib's tests |
+
+## OpenVINS Codebase Extensions
 
 * **[ov_plane](https://github.com/rpng/ov_plane)** - A real-time monocular visual-inertial odometry (VIO) system which leverages
   environmental planes. At the core it presents an efficient robust monocular-based plane detection algorithm which does
@@ -315,7 +410,7 @@ zstudio                                   # or: zstudio --open /path/log0005
   closure detection to improve frequency.
 
 
-## Demo Videos
+## OpenVINS Demo Videos
 
 <a href="http://www.youtube.com/watch?v=KCX51GvYGss">
    <img src="https://raw.githubusercontent.com/rpng/open_vins/master/docs/youtube/KCX51GvYGss.jpg" width="120" height="90" />
@@ -351,10 +446,8 @@ zstudio                                   # or: zstudio --open /path/log0005
 
 ## Credit / Licensing
 
-This code was written by the [Robot Perception and Navigation Group (RPNG)](https://sites.udel.edu/robot/) at the
-University of Delaware. If you have any issues with the code please open an issue on our github page with relevant
-implementation details and references. For researchers that have leveraged or compared to this work, please cite the
-following:
+The OpenVINS core was written by the [Robot Perception and Navigation Group (RPNG)](https://sites.udel.edu/robot/) at the
+University of Delaware. For researchers that have leveraged or compared to this work, please cite the following:
 
 ```txt
 @Conference{Geneva2020ICRA,
@@ -367,9 +460,10 @@ following:
 }
 ```
 
-The extensions described in
-[Extensions by Joao Leonardo Silva Cotta and ModalAI](#extensions-by-joao-leonardo-silva-cotta-and-modalai) — the
-estimator work, ov_zcalib and zstudio — are by **Joao Leonardo Silva Cotta, PhD**, developed at [ModalAI](https://www.modalai.com/).
+Tupi VINS is maintained by [VultureAI](https://github.com/VultureAI-LA); please report issues on
+[its issue tracker](https://github.com/VultureAI-LA/tupi_vins/issues) with the relevant implementation details.
+The extensions described in [VultureAI Extensions](#vultureai-extensions) — the estimator work, ov_zcalib and
+zstudio — are by **Joao Leonardo Silva Cotta, PhD**; their development began at ModalAI in May 2025.
 With thanks to Alex K., Donald H., Reginald W., James S. and Kyle T.
 
 The codebase and documentation is licensed under the [GNU General Public License v3 (GPL-3)](https://www.gnu.org/licenses/gpl-3.0.txt).

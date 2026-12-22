@@ -6,11 +6,18 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/../ov_core/cmake/EigenAbi.cmake)
 # Include libraries (if we don't have opencv 4, then fallback to opencv 3)
 # The OpenCV version needs to match the one used by cv_bridge otherwise you will get a segmentation fault!
 find_package(Eigen3 REQUIRED)
+# Eigen 5 exports only the Eigen3::Eigen target, not EIGEN3_INCLUDE_DIR
+if (NOT EIGEN3_INCLUDE_DIR AND TARGET Eigen3::Eigen)
+    get_target_property(EIGEN3_INCLUDE_DIR Eigen3::Eigen INTERFACE_INCLUDE_DIRECTORIES)
+endif ()
 # Skip find_package if OpenCV was already configured (e.g., for cross-compilation)
 if (NOT OpenCV_FOUND)
     find_package(OpenCV 3 QUIET)
     if (NOT OpenCV_FOUND)
-        find_package(OpenCV 4 REQUIRED)
+        find_package(OpenCV 4 QUIET)
+        if (NOT OpenCV_FOUND)
+            find_package(OpenCV 5 REQUIRED)
+        endif ()
     endif ()
 endif ()
 # Boost is OPTIONAL: the estimator core is boost-free (ChronoProf/FsLite/chi2 table/
@@ -21,6 +28,11 @@ message(STATUS "OPENCV: " ${OpenCV_VERSION})
 
 # If we will compile with aruco support
 option(ENABLE_ARUCO_TAGS "Enable or disable aruco tag (disable if no contrib modules)" ON)
+# OpenCV 5 has no contrib aruco module (ArUco moved into objdetect with a new API)
+if (ENABLE_ARUCO_TAGS AND NOT "opencv_aruco" IN_LIST OpenCV_LIBS)
+    message(STATUS "OpenCV ${OpenCV_VERSION} has no aruco module, disabling aruco tags")
+    set(ENABLE_ARUCO_TAGS OFF)
+endif ()
 if (NOT ENABLE_ARUCO_TAGS)
     add_definitions(-DENABLE_ARUCO_TAGS=0)
     message(WARNING "DISABLING ARUCOTAG TRACKING!")
@@ -69,6 +81,27 @@ elseif (OV_USE_MODAL_FLOW)
 endif ()
 add_definitions(-DHAVE_OPENCL=${OV_USE_MODAL_FLOW} -DOV_HAVE_MODAL_FLOW=${OV_USE_MODAL_FLOW})
 
+# LibreTrackCL: the open-source OpenCL tracker (src/track/libretrackcl, TrackLibreCL). It needs only
+# OpenCL 1.2 headers and a loader, so OV_LIBRETRACKCL=AUTO (default) builds it whenever OpenCL is
+# found, on any platform; ON fails without OpenCL; OFF never builds it. It extends TrackKLT, so a
+# build with DISABLE_TRACK_KLT has none.
+set(OV_LIBRETRACKCL "AUTO" CACHE STRING "Build the LibreTrackCL OpenCL tracker: AUTO, ON or OFF")
+if (NOT "$ENV{OV_LIBRETRACKCL}" STREQUAL "")
+    set(OV_LIBRETRACKCL "$ENV{OV_LIBRETRACKCL}")
+endif ()
+set(OV_USE_LIBRETRACKCL 0)
+if (NOT OV_LIBRETRACKCL STREQUAL "OFF" AND NOT DISABLE_TRACK_KLT)
+    find_package(OpenCL QUIET)
+    if (OpenCL_FOUND)
+        set(OV_USE_LIBRETRACKCL 1)
+        message(STATUS "LibreTrackCL OpenCL tracker enabled (OpenCL ${OpenCL_VERSION_STRING})")
+    elseif (OV_LIBRETRACKCL STREQUAL "ON")
+        message(FATAL_ERROR "OV_LIBRETRACKCL=ON, but no OpenCL headers and library were found")
+    else ()
+        message(STATUS "LibreTrackCL unavailable: no OpenCL headers and library found")
+    endif ()
+endif ()
+
 # check if we have our python libs files (will search for python3 then python2 installs)
 # sudo apt-get install python-matplotlib python-numpy python-dev
 # https://cmake.org/cmake/help/v3.10/module/FindPythonLibs.html
@@ -96,9 +129,9 @@ endif ()
 
 # Enable compile optimizations
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64" OR CMAKE_CROSSCOMPILING)
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -march=armv8.2-a -O3 -ffast-math -fomit-frame-pointer -fno-signed-zeros -fno-math-errno -funroll-loops -ftree-vectorize")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -march=armv8.2-a -O3 -ffast-math -fno-finite-math-only -fomit-frame-pointer -fno-signed-zeros -fno-math-errno -funroll-loops -ftree-vectorize")
 else()
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -march=native -O3 -ffast-math -fomit-frame-pointer -fno-signed-zeros -fno-math-errno -funroll-loops -ftree-vectorize")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -march=native -O3 -ffast-math -fno-finite-math-only -fomit-frame-pointer -fno-signed-zeros -fno-math-errno -funroll-loops -ftree-vectorize")
 endif()
 
 # Enable debug flags (use if you want to debug in gdb)
@@ -129,6 +162,16 @@ if (OV_CORE_BUILD_TESTS)
     target_include_directories(test_camera_projection PRIVATE ${Boost_INCLUDE_DIRS})
     target_link_libraries(test_camera_projection ov_core_lib ${thirdparty_libraries})
     add_test(NAME test_camera_projection COMMAND test_camera_projection)
+endif ()
+
+# LibreTrackCL against ground truth and OpenCV (skips when no OpenCL device is present).
+if (OV_CORE_BUILD_TESTS AND OV_USE_LIBRETRACKCL)
+    add_executable(test_libretrackcl src/test_libretrackcl.cpp)
+    target_link_libraries(test_libretrackcl ov_core_lib ${thirdparty_libraries})
+    add_test(NAME test_libretrackcl COMMAND test_libretrackcl)
+    add_executable(test_track_librecl src/test_track_librecl.cpp)
+    target_link_libraries(test_track_librecl ov_core_lib ${thirdparty_libraries})
+    add_test(NAME test_track_librecl COMMAND test_track_librecl)
 endif ()
 
 # TrackOCL on the host OpenCL harness (built when a libmodal-flow source tree is used).

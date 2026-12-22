@@ -1,3 +1,9 @@
+# $ORIGIN is ELF-only; Mach-O resolves the same relative path through @loader_path
+if (APPLE)
+    set(OV_ORIGIN "@loader_path")
+else ()
+    set(OV_ORIGIN "\$ORIGIN")
+endif ()
 # ov_zcalib: the targetless in-flight visual-inertial calibrator (upstream-OpenVINS
 # layout, minimal instrumentation). Built behind OV_BUILD_CALIB; the server's
 # --calibrate mode links ov_zcalib_lib, and the ov_zcalibrate CLI is the host
@@ -11,6 +17,10 @@ cmake_minimum_required(VERSION 3.5)
 project(ov_zcalib)
 
 find_package(Eigen3 REQUIRED)
+# Eigen 5 exports only the Eigen3::Eigen target, not EIGEN3_INCLUDE_DIR
+if (NOT EIGEN3_INCLUDE_DIR AND TARGET Eigen3::Eigen)
+    get_target_property(EIGEN3_INCLUDE_DIR Eigen3::Eigen INTERFACE_INCLUDE_DIRECTORIES)
+endif ()
 include(GNUInstallDirs)
 include(${CMAKE_CURRENT_SOURCE_DIR}/../ov_core/cmake/EigenAbi.cmake)
 
@@ -25,6 +35,7 @@ if (CATKIN_DEVEL_PREFIX OR "$ENV{ROS_VERSION}" STREQUAL "1")
     include_directories(${catkin_INCLUDE_DIRS})
 elseif ("$ENV{ROS_VERSION}" STREQUAL "2")
     find_package(ament_cmake REQUIRED)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/AmentTargetDependenciesCompat.cmake)
     find_package(rclcpp REQUIRED)
     find_package(sensor_msgs REQUIRED)
     find_package(cv_bridge REQUIRED)
@@ -45,9 +56,9 @@ include_directories(
 # with one allocator and free with another -- glibc's "double free or corruption (out)".
 set(CMAKE_CXX_STANDARD 17)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64" OR CMAKE_CROSSCOMPILING)
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -march=armv8.2-a -O3 -ffast-math -fomit-frame-pointer -fno-signed-zeros -fno-math-errno -funroll-loops -ftree-vectorize")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -march=armv8.2-a -O3 -ffast-math -fno-finite-math-only -fomit-frame-pointer -fno-signed-zeros -fno-math-errno -funroll-loops -ftree-vectorize")
 else()
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -march=native -O3 -ffast-math -fomit-frame-pointer -fno-signed-zeros -fno-math-errno -funroll-loops -ftree-vectorize")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -march=native -O3 -ffast-math -fno-finite-math-only -fomit-frame-pointer -fno-signed-zeros -fno-math-errno -funroll-loops -ftree-vectorize")
 endif()
 
 # Port ladder (grows with task 4): core/ (runner) + run_calibrate.cpp remain; each stage
@@ -176,10 +187,14 @@ endif ()
 # consumes the tracker-free session record, so DISABLE_TRACK_KLT does not
 # constrain it — on-target replay is how solve-time work gets measured.
 add_executable(ov_zcalibrate src/run_calibrate.cpp)
-target_link_libraries(ov_zcalibrate ov_zcalib_lib)
+# ov_core's inline camera models call OpenCV (cv::fisheye in CamEqui.h). An
+# installed ov_core (colcon) does not carry OpenCV along, so link it here.
+find_package(OpenCV REQUIRED)
+target_include_directories(ov_zcalibrate PRIVATE ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(ov_zcalibrate ov_zcalib_lib ${OpenCV_LIBRARIES})
 if (ZCALIB_ROS_VERSION EQUAL 0)
-    set_target_properties(ov_zcalib_lib PROPERTIES INSTALL_RPATH "$ORIGIN")
-    set_target_properties(ov_zcalibrate PROPERTIES INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
+    set_target_properties(ov_zcalib_lib PROPERTIES INSTALL_RPATH "${OV_ORIGIN}")
+    set_target_properties(ov_zcalibrate PROPERTIES INSTALL_RPATH "${OV_ORIGIN}/../${CMAKE_INSTALL_LIBDIR}")
     install(TARGETS ov_zcalibrate RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 else ()
     install(TARGETS ov_zcalibrate RUNTIME DESTINATION lib/${PROJECT_NAME})
@@ -209,7 +224,7 @@ if (NOT DISABLE_TRACK_KLT)
     target_include_directories(ov_zcalib_track PRIVATE ${OpenCV_INCLUDE_DIRS})
     target_link_libraries(ov_zcalib_track ov_zcalib_lib ${OpenCV_LIBRARIES})
     if (ZCALIB_ROS_VERSION EQUAL 0)
-        set_target_properties(ov_zcalib_track PROPERTIES INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
+        set_target_properties(ov_zcalib_track PROPERTIES INSTALL_RPATH "${OV_ORIGIN}/../${CMAKE_INSTALL_LIBDIR}")
         install(TARGETS ov_zcalib_track RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
     else ()
         if (ZCALIB_ROS_VERSION EQUAL 2)

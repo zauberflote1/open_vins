@@ -21,6 +21,7 @@
  */
 
 #include "UpdaterZeroVelocity.h"
+#include <cmath>
 
 #include <cstdint>
 #include <cstring>
@@ -409,6 +410,13 @@ bool UpdaterZeroVelocity::try_update_at_imu(std::shared_ptr<State> state, double
     }
   }
 
+  // Sustained inertial stillness (set_still_override) overrides the motion test like a passing
+  // disparity test: a camera at rest is held even when its velocity estimate has drifted past the
+  // gate or its view is too dark or blank for the disparity test.
+  const bool still_passed = _still_window > 0.0 && sustained_still(time1);
+  if (still_passed && !disparity_passed)
+    PRINT_INFO(CYAN "[ZUPT]: passed sustained IMU stillness (%.2f s)\n" RESET, _still_window);
+
   // Check if we are currently zero velocity
   // We need to pass the chi2 and not be above our velocity threshold
   const double chi2_limit = _options.chi2_multipler * chi2_check;
@@ -416,7 +424,7 @@ bool UpdaterZeroVelocity::try_update_at_imu(std::shared_ptr<State> state, double
   // A valid low-disparity observation may override the motion test, but cannot
   // make invalid inertial arithmetic safe to apply to the filter.
   if (!valid_innovation || !valid_innovation_limit(chi2_limit) || !ov_core::numeric::finite(velocity_norm) ||
-      (!disparity_passed && (chi2 > chi2_limit || velocity_norm > _zupt_max_velocity))) {
+      (!disparity_passed && !still_passed && (chi2 > chi2_limit || velocity_norm > _zupt_max_velocity))) {
     last_zupt_state_timestamp = 0.0;
     last_zupt_count = 0;
     if (physical)
@@ -448,6 +456,17 @@ bool UpdaterZeroVelocity::try_update_at_imu(std::shared_ptr<State> state, double
   }
   PRINT_INFO(CYAN "[ZUPT]: accepted |v_IinG| = %.3f (chi2 %.3f < %.3f)\n" RESET, state->_imu->vel().norm(), chi2,
              _options.chi2_multipler * chi2_check);
+
+  // At confirmed rest the velocity is zero: measure it. The constraint above only reaches the
+  // velocity through correlations, so an estimate that drifted would otherwise survive the rest.
+  if (_velocity_sigma > 0.0 && std::isfinite(_velocity_sigma) && (disparity_passed || still_passed)) {
+    const std::vector<std::shared_ptr<Type>> v_order = {state->_imu->v()};
+    const Eigen::MatrixXd Hv = Eigen::MatrixXd::Identity(3, 3);
+    const Eigen::VectorXd rv = -state->_imu->vel();
+    const Eigen::MatrixXd Rv = std::pow(_velocity_sigma, 2) * Eigen::MatrixXd::Identity(3, 3);
+    if (!StateHelper::EKFUpdate(state, v_order, Hv, rv, Rv))
+      PRINT_WARNING(YELLOW "[ZUPT]: zero-velocity measurement rejected\n" RESET);
+  }
 
   // Do our update, only do this update if we have previously detected
   // If we have succeeded, then we should remove the current timestamp feature tracks
@@ -495,8 +514,34 @@ void UpdaterZeroVelocity::reset_for_new_state() {
   _prop->invalidate_cache();
 }
 
+bool UpdaterZeroVelocity::sustained_still(double until) const {
+  // Samples in (until - window, until]; they must span (nearly) the whole window.
+  Eigen::Vector3d w_sum = Eigen::Vector3d::Zero(), a_sum = Eigen::Vector3d::Zero();
+  Eigen::Vector3d w_sq = Eigen::Vector3d::Zero(), a_sq = Eigen::Vector3d::Zero();
+  double first = until, last = until - _still_window;
+  int n = 0;
+  for (const auto &m : still_history) {
+    if (!(m.timestamp > until - _still_window && m.timestamp <= until))
+      continue;
+    w_sum += m.wm;
+    a_sum += m.am;
+    w_sq += m.wm.cwiseProduct(m.wm);
+    a_sq += m.am.cwiseProduct(m.am);
+    first = std::min(first, m.timestamp);
+    last = std::max(last, m.timestamp);
+    ++n;
+  }
+  if (n < 10 || last - first < 0.9 * _still_window)
+    return false;
+  const Eigen::Vector3d w_var = (w_sq - w_sum.cwiseProduct(w_sum) / n) / (n - 1);
+  const Eigen::Vector3d a_var = (a_sq - a_sum.cwiseProduct(a_sum) / n) / (n - 1);
+  const double w_std = std::sqrt(std::max(0.0, w_var.sum())), a_std = std::sqrt(std::max(0.0, a_var.sum()));
+  return w_std <= _still_max_gyro_std && a_std <= _still_max_accel_std;
+}
+
 UpdaterZeroVelocity::Snapshot UpdaterZeroVelocity::capture() const {
   Snapshot snapshot;
+  snapshot.still_history = still_history;
   snapshot.imu_data = imu_data;
   snapshot.camera_history = camera_history;
   snapshot.last_prop_time_offset = last_prop_time_offset;
@@ -510,6 +555,7 @@ UpdaterZeroVelocity::Snapshot UpdaterZeroVelocity::capture() const {
 }
 
 void UpdaterZeroVelocity::restore(const Snapshot &snapshot) {
+  still_history = snapshot.still_history;
   imu_data = snapshot.imu_data;
   camera_history = snapshot.camera_history;
   last_prop_time_offset = snapshot.last_prop_time_offset;
@@ -529,6 +575,7 @@ void UpdaterZeroVelocity::feed_imu_batch(const std::vector<ov_core::ImuData>& me
     imu_data.reserve(imu_data.size() + messages.size()); // Pre-allocate space
     for (const auto& msg : messages) {
         imu_data.emplace_back(msg);
+        remember_still(msg);
     }
 
     // Clean old measurements if needed

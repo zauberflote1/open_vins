@@ -10,12 +10,13 @@ is device-specific, so it is rebuilt from the log.
 Template search order (first hit per preset name wins):
 
 1. ``$OV_CONFIG_DIR`` (a directory of presets),
-2. the source checkout: the nearest ``config/`` above this file that contains
+2. the user's own presets (``user_presets_dir()``: presets made from calibrations),
+3. the source checkout: the nearest ``config/`` above this file that contains
    ``*/estimator_config.yaml``,
-3. installed packages: ``<prefix>/share/ov_msckf/config`` for every prefix in
+4. installed packages: ``<prefix>/share/ov_msckf/config`` for every prefix in
    ``AMENT_PREFIX_PATH`` / ``CMAKE_PREFIX_PATH`` (ov_msckf installs its configs
    there for ROS 2), and ``config/`` under ``ROS_PACKAGE_PATH`` entries,
-4. the studio's own install: ``<prefix>/share/zstudio/openvins_config``.
+5. the studio's own install: ``<prefix>/share/zstudio/openvins_config``.
 
 Default template: ``voxl_sim`` for voxl-logger logs -- it carries the shipped
 VOXL production estimator set (AR0144 fisheye, 1 kHz IMU) -- and ``euroc_mav``
@@ -32,9 +33,11 @@ Stamps streamed from logs are already center-row mid-exposure (see
 """
 
 from datetime import datetime
+import json
 import math
 import os
 from pathlib import Path
+import sys
 
 import numpy as np
 
@@ -43,6 +46,7 @@ from .params import ParamFile, ParamSet
 
 ESTIMATOR = "estimator_config.yaml"
 GLOBAL_TEMPLATE = "euroc_mav"
+D455_TEMPLATE = "d455"  # RealSense D455: live D455 (direct) and its recorded bags
 VOXL_TEMPLATE = "voxl_sim"
 _OUTPUT_KEYS = ("record_timing_filepath", "filepath_est", "filepath_std", "filepath_gt")
 _IMU_INTRINSICS = {
@@ -73,10 +77,23 @@ REQUIRED_KEYS = (
     (
         "use_gpu",
         False,
-        "TrackOCL (libmodal-flow) when this build has it; CPU TrackKLT otherwise",
+        "track on an OpenCL device (gpu_tracker picks TrackOCL or LibreTrackCL); CPU TrackKLT otherwise",
         "use_klt",
     ),
 )
+
+
+def user_presets_dir():
+    """Where presets made in the studio live (``$ZSTUDIO_PRESETS`` overrides)."""
+    env = os.environ.get("ZSTUDIO_PRESETS")
+    if env:
+        return Path(env).expanduser()
+    home = Path.home()
+    if sys.platform == "darwin":
+        return home / "Library" / "Application Support" / "zstudio" / "presets"
+    if os.name == "nt":
+        return Path(os.environ.get("APPDATA") or home) / "zstudio" / "presets"
+    return Path(os.environ.get("XDG_DATA_HOME") or home / ".local" / "share") / "zstudio" / "presets"
 
 
 def config_roots():
@@ -85,6 +102,7 @@ def config_roots():
     env = os.environ.get("OV_CONFIG_DIR")
     if env:
         roots.append(Path(env).expanduser())
+    roots.append(user_presets_dir())
     for parent in Path(__file__).resolve().parents:
         candidate = parent / "config"
         if candidate.is_dir() and any(candidate.glob(f"*/{ESTIMATOR}")):
@@ -139,7 +157,8 @@ def template_path(name):
 
 def default_template(log=None):
     names = list_templates()
-    preferred = VOXL_TEMPLATE if getattr(log, "kind", "") == "voxl" else GLOBAL_TEMPLATE
+    kind = "d455" if _is_d455(log) else getattr(log, "kind", "")
+    preferred = {"voxl": VOXL_TEMPLATE, "d455": D455_TEMPLATE}.get(kind, GLOBAL_TEMPLATE)
     for name in (preferred, GLOBAL_TEMPLATE):
         if name in names:
             return name
@@ -148,6 +167,20 @@ def default_template(log=None):
             "no OpenVINS config templates found; set OV_CONFIG_DIR to a directory of presets"
         )
     return names[0]
+
+
+def _is_d455(log):
+    """The live D455 source, or a bag written by its recorder (provenance sidecar)."""
+    if getattr(log, "kind", "") == "d455":
+        return True
+    path = getattr(log, "path", None)
+    if path is None:
+        return False
+    try:
+        sidecar = json.loads(Path(str(path) + ".capture.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(sidecar, dict) and sidecar.get("recorder") == "zstudio D455 (direct)"
 
 
 def _rate(times):
@@ -351,7 +384,10 @@ def generate(
             else 5.0
         )
         if rest is not None and tilt > static_gate - 1.0 and static_gate >= 0:
-            wanted = float(min(179.0, math.ceil(tilt + 5.0)))
+            # A still start measures gravity directly, so it initializes at any attitude: a D455
+            # set down lens-up reads 179.7 deg from raw -Z, and a 179 deg cap refused it (the user
+            # then turned on dynamic initialization, which diverged from hand-held motion).
+            wanted = float(min(180.0, math.ceil(tilt + 5.0)))
             if "init_static_gravity_max_angle" in est:
                 est.set("init_static_gravity_max_angle", wanted)
             else:
@@ -366,7 +402,10 @@ def generate(
                 f"with this mounting ({tilt:.1f} deg from raw -Z)"
             )
     early = imu.data[imu.times <= imu.times[0] + 3.0]
-    if find_rest(early) is None and est.value("init_dyn_use") is False:
+    if getattr(log, "live", False) and est.value("init_dyn_use") is False:
+        # A live run starts at Run, not at the log's first seconds: it waits for a still start.
+        notes.append("live: static initialization; hold the camera steady (or set it down) for about 2 s, then move it")
+    elif find_rest(early) is None and est.value("init_dyn_use") is False:
         est.set("init_dyn_use", True)
         notes.append(
             "init_dyn_use: true; the log is already moving in its first 3 s, so static initialization cannot start"

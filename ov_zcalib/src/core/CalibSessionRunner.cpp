@@ -601,9 +601,10 @@ void CalibSessionRunner::handle_window_(WindowData &&w, const WindowMeta &m) {
     }
     if (cfg_.verbose)
       std::printf("[session] window %d REJECTED by seed gates: |g|=%.2f (%.2f) |ba|=%.3f ang=%.1f mrad metric=%.3f m "
-                  "(depth %.2f) solved=%d/%d fallback=%d\n",
+                  "(depth %.2f) solved=%d/%d fallback=%d (behind a camera %d) median ang=%.1f mrad\n",
                   rep_.windows_harvested, sr.g_mag, calib_.grav_mag, sr.ba_mag, 1e3 * sr.mean_ang_resid,
-                  sr.mean_ang_resid * sr.median_depth, sr.median_depth, sr.feats_solved, (int)w.num_feats, sr.feats_fallback);
+                  sr.mean_ang_resid * sr.median_depth, sr.median_depth, sr.feats_solved, (int)w.num_feats, sr.feats_fallback,
+                  sr.feats_behind, 1e3 * sr.median_ang_resid);
     return;
   }
   // Two-stage admission (solver-time): the reservoir decision is fingerprint-
@@ -2865,8 +2866,28 @@ void CalibSessionRunner::solve_verify_commit_() {
   enter_(RunnerState::DONE, "session complete");
 }
 
+void CalibSessionRunner::apply_seed_override(SessionSeed &seed, const SeedOverride *seed_override) {
+  if (!seed_override)
+    return;
+  if (seed_override->imu)
+    seed.calib.imu = *seed_override->imu;
+  if (seed_override->Tg)
+    seed.calib.imu.Tg = *seed_override->Tg; // after `imu`: Tg is its own axis, never a side effect
+  if (seed_override->noise)
+    seed.calib.noise = *seed_override->noise;
+  const size_t c = (size_t)seed_override->cam;
+  if (c < seed.calib.cams.size()) {
+    if (seed_override->q_ItoC)
+      seed.calib.cams[c].q_ItoC = *seed_override->q_ItoC;
+    if (seed_override->p_IinC)
+      seed.calib.cams[c].p_IinC = *seed_override->p_IinC;
+    if (seed_override->td)
+      seed.calib.cams[c].td = *seed_override->td;
+  }
+}
+
 bool CalibSessionRunner::run_replay(const std::string &record_path, const SessionConfig &cfg, SessionReport &out,
-                                    const SeedOverride *seed_override) {
+                                    const SeedOverride *seed_override, const SeedPrepare &prepare) {
   SessionRecordReader rd;
   if (!rd.open(record_path)) {
     out = SessionReport();
@@ -2878,23 +2899,14 @@ bool CalibSessionRunner::run_replay(const std::string &record_path, const Sessio
   // may be patched so ONE recorded session can be scored across the seeding
   // matrix (blind vs chain-seeded, per block).
   SessionSeed seed = rd.seed();
-  if (seed_override) {
-    if (seed_override->imu)
-      seed.calib.imu = *seed_override->imu;
-    if (seed_override->Tg)
-      seed.calib.imu.Tg = *seed_override->Tg; // after `imu`: Tg is its own axis, never a side effect
-    if (seed_override->noise)
-      seed.calib.noise = *seed_override->noise;
-    const size_t c = (size_t)seed_override->cam;
-    if (c < seed.calib.cams.size()) {
-      if (seed_override->q_ItoC)
-        seed.calib.cams[c].q_ItoC = *seed_override->q_ItoC;
-      if (seed_override->p_IinC)
-        seed.calib.cams[c].p_IinC = *seed_override->p_IinC;
-      if (seed_override->td)
-        seed.calib.cams[c].td = *seed_override->td;
-    }
+  std::string reason;
+  if (prepare && !prepare(seed, reason)) {
+    out = SessionReport();
+    out.final_state = RunnerState::ABORT;
+    out.abort_reason = reason;
+    return false;
   }
+  apply_seed_override(seed, seed_override);
   CalibSessionRunner runner(cfg, seed);
   bool is_imu = false;
   RawImu s;

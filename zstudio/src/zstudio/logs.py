@@ -168,6 +168,15 @@ class CameraStream:
         raw = self._raw or {}
         return raw.get("width", self.width), raw.get("height", self.height)
 
+    def set_recorded(self, width, height, intrinsics):
+        """The stream's own size and intrinsics, before any studio rotation.
+
+        For sources that learn them after the stream exists (a live camera's
+        calibration arrives over the wire); the current rotation is applied on top.
+        """
+        self._raw = {"width": width, "height": height, "intrinsics": intrinsics}
+        self.set_rotation(self.rotation)
+
     def set_rotation(self, degrees):
         """Rotate frames clockwise (0/90/180/270) like VOXL's en_rotate.
 
@@ -240,7 +249,9 @@ class CameraStream:
 def is_log_path(path):
     path = Path(path).expanduser()
     if path.is_dir():
-        return (path / "info.json").is_file() or (path / "metadata.yaml").is_file()
+        from .bagrepair import needs_repair
+
+        return (path / "info.json").is_file() or (path / "metadata.yaml").is_file() or needs_repair(path)
     return (
         path.suffix.lower() in (".bag", ".db3", ".mcap") or path.name == "metadata.yaml"
     )
@@ -248,11 +259,17 @@ def is_log_path(path):
 
 def _bag_root(path):
     path = Path(path).expanduser().resolve()
+    from .bagrepair import needs_repair, repair_bag
+
+    if path.suffix.lower() == ".db3" and needs_repair(path.parent):
+        path = path.parent  # a recording that never closed (repaired below)
     if path.name == "metadata.yaml" or (
         path.suffix.lower() in (".db3", ".mcap")
         and (path.parent / "metadata.yaml").is_file()
     ):
         return path.parent
+    if needs_repair(path):
+        repair_bag(path)  # its metadata.yaml, rebuilt from the database
     return path
 
 

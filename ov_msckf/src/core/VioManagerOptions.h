@@ -111,6 +111,20 @@ struct VioManagerOptions {
   /// Max disparity we will consider to try to do a zupt (i.e. if above this, don't do zupt)
   double zupt_max_disparity = 1.0;
 
+  /// Sustained IMU stillness counts as zero velocity, like a passing disparity test: over this many
+  /// seconds the angular rate and specific force vary by at most the two standard deviations below
+  /// (UpdaterZeroVelocity::set_still_override). 0 disables it.
+  double zupt_still_window = 0.0;
+  double zupt_still_max_gyro_std = 0.02;  ///< [rad/s]
+  double zupt_still_max_accel_std = 0.1;  ///< [m/s^2]
+
+  /// Zero-velocity measurement sigma [m/s] applied when a ZUPT is accepted because the camera is
+  /// confirmed at rest (disparity or sustained IMU stillness). The ZUPT itself only constrains the
+  /// orientation and biases, and those two tests accept it whatever the velocity estimate: a
+  /// hand-held run that drifted to 2.35 m/s kept that velocity through a 10 s rest and resumed with
+  /// it. <= 0 (the default) disables the measurement.
+  double zupt_velocity_sigma = 0.0;
+
   /// If we should only use the zupt at the very beginning static initialization phase
   bool zupt_only_at_beginning = false;
 
@@ -145,6 +159,10 @@ struct VioManagerOptions {
       parser->parse_config("zupt_max_velocity", zupt_max_velocity);
       parser->parse_config("zupt_noise_multiplier", zupt_noise_multiplier);
       parser->parse_config("zupt_max_disparity", zupt_max_disparity);
+      parser->parse_config("zupt_still_window", zupt_still_window, false);
+      parser->parse_config("zupt_still_max_gyro_std", zupt_still_max_gyro_std, false);
+      parser->parse_config("zupt_still_max_accel_std", zupt_still_max_accel_std, false);
+      parser->parse_config("zupt_velocity_sigma", zupt_velocity_sigma, false);
       parser->parse_config("zupt_only_at_beginning", zupt_only_at_beginning);
       parser->parse_config("prop_window", prop_window);
       parser->parse_config("zupt_prop_window", zupt_prop_window);
@@ -159,6 +177,9 @@ struct VioManagerOptions {
     PRINT_DEBUG("  - zupt_max_velocity: %.2f\n", zupt_max_velocity);
     PRINT_DEBUG("  - zupt_noise_multiplier: %.2f\n", zupt_noise_multiplier);
     PRINT_DEBUG("  - zupt_max_disparity: %.4f\n", zupt_max_disparity);
+    PRINT_DEBUG("  - zupt_still: %.2f s, gyro std %.3f rad/s, accel std %.3f m/s^2\n", zupt_still_window, zupt_still_max_gyro_std,
+                zupt_still_max_accel_std);
+    PRINT_DEBUG("  - zupt_velocity_sigma: %.3f m/s\n", zupt_velocity_sigma);
     PRINT_DEBUG("  - zupt_only_at_beginning?: %d\n", zupt_only_at_beginning);
     PRINT_DEBUG("  - prop_window: %.2f\n", prop_window);
     PRINT_DEBUG("  - zupt_prop_window: %.2f\n", zupt_prop_window);
@@ -595,6 +616,24 @@ struct VioManagerOptions {
   // If we should use GPU to run tracking functions
   bool use_gpu = false;
 
+  /// Which GPU tracker use_gpu selects: "auto" (TrackOCL when built with libmodal-flow, else
+  /// LibreTrackCL when built with OpenCL, else the CPU tracker), "libretrackcl" or "modal_flow".
+  std::string gpu_tracker = "auto";
+
+  /// LibreTrackCL: start each track from its gyro-predicted position; false starts it from its last
+  /// position, as TrackKLT does (the tracker is then not fed the gyro at all).
+  bool libretrackcl_gyro_prediction = true;
+  /// LibreTrackCL: also solve a window's gain and bias where they changed significantly, for
+  /// input that is not histogram-equalized (equalization already cancels exposure changes).
+  bool libretrackcl_photometric = false;
+  /// LibreTrackCL: forward-backward round-trip limit [px] (the RANSAC threshold); 0 disables it.
+  double libretrackcl_max_fb_error = 2.0;
+  /// LibreTrackCL: finest pyramid level tracked. 0 tracks at full resolution like the CPU tracker;
+  /// 1 skips it and doubles the level-1 result: faster and longer tracks, but ~0.03 px precision
+  /// instead of ~0.012 px, which the filter feels: on TUM-VI outdoors4 (monocular) the drift rose
+  /// from 1.25 % to 3.90 % of the distance travelled.
+  int libretrackcl_finest_level = 0;
+
   // Session-static stereo calibration packed for libmodal-flow. Populated by
   // VoxlConfigure (intrinsics + composed extrinsic) and marked valid once the
   // full pack is filled in. VioManager passes it into TrackOCL via
@@ -666,6 +705,15 @@ struct VioManagerOptions {
       parser->parse_config("use_stereo", use_stereo);
       parser->parse_config("use_klt", use_klt);
       parser->parse_config("use_gpu", use_gpu);
+      parser->parse_config("gpu_tracker", gpu_tracker, false);
+      parser->parse_config("libretrackcl_gyro_prediction", libretrackcl_gyro_prediction, false);
+      parser->parse_config("libretrackcl_photometric", libretrackcl_photometric, false);
+      parser->parse_config("libretrackcl_max_fb_error", libretrackcl_max_fb_error, false);
+      parser->parse_config("libretrackcl_finest_level", libretrackcl_finest_level, false);
+      if (gpu_tracker != "auto" && gpu_tracker != "libretrackcl" && gpu_tracker != "modal_flow") {
+        PRINT_ERROR(RED "gpu_tracker must be auto, libretrackcl or modal_flow (got %s)\n" RESET, gpu_tracker.c_str());
+        std::exit(EXIT_FAILURE);
+      }
       parser->parse_config("use_aruco", use_aruco);
       parser->parse_config("downsize_aruco", downsize_aruco);
       parser->parse_config("downsample_cameras", downsample_cameras);
@@ -700,6 +748,9 @@ struct VioManagerOptions {
     PRINT_DEBUG("  - use_stereo: %d\n", use_stereo);
     PRINT_DEBUG("  - use_klt: %d\n", use_klt);
     PRINT_DEBUG("  - use_gpu: %d\n", use_gpu);
+    PRINT_DEBUG("  - gpu_tracker: %s\n", gpu_tracker.c_str());
+    PRINT_DEBUG("  - libretrackcl: gyro prediction %d, photometric %d, max fb error %.2f px, finest level %d\n",
+                libretrackcl_gyro_prediction, libretrackcl_photometric, libretrackcl_max_fb_error, libretrackcl_finest_level);
     PRINT_DEBUG("  - use_aruco: %d\n", use_aruco);
     PRINT_DEBUG("  - downsize aruco: %d\n", downsize_aruco);
     PRINT_DEBUG("  - downsize cameras: %d\n", downsample_cameras);

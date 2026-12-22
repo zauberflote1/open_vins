@@ -10,6 +10,15 @@
  * format this tool replays.
  *
  *   --replay <session.bin>   run the calibrator over a recorded session (CI path)
+ *   --stream <session.bin>   LIVE host session: read an ov_core sensor stream
+ *                            (OVSS v1) on stdin, track it with TrackKLT
+ *                            (CaptureCore, recording <session.bin> exactly as
+ *                            ov_zcalib_track would) and feed the same session
+ *                            runner as each sample arrives. Prints one
+ *                            "[live] ..." status line per second of stream time
+ *                            (state, windows, readiness, motion prompt);
+ *                            --stop-when-ready ends collection once the
+ *                            information target is met, else the end record does.
  *   --voxl <log000N_dir>     convert a voxl-logger log (KLT at the per-unit
  *                            intrinsics shipped inside the log), then calibrate
  *   --selftest               seed-identity writeback smoke test
@@ -27,16 +36,22 @@
  * (at your option) any later version.
  */
 
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
 #include <sys/utsname.h>
 
 #include "utils/VoxlLogFeeder.h"
+#ifndef DISABLE_TRACK_KLT
+#include "ros/CaptureCore.h"
+#include "utils/sensor_stream.h"
+#endif
 #include "utils/YamlWriteback.h"
 #include "utils/ReportJson.h"
 #include "core/CalibSessionRunner.h"
 #include "core/SessionProfiles.h"
+#include "core/CalibConfigYaml.h"
 #include "utils/quat_ops.h"
 
 using namespace ov_zcalib;
@@ -73,13 +88,16 @@ static void print_report(const SessionReport &rep) {
 }
 
 int main(int argc, char **argv) {
-  std::string replay_path, voxl_dir, out_yaml = "ov_zcalib_result.yaml";
+  std::string replay_path, voxl_dir, stream_record, out_yaml = "ov_zcalib_result.yaml";
+  bool stop_when_ready = false;
+  int stream_features = 200;
   std::string report_json;
   bool temperature_unavailable = false;
   // Line buffering lets desktop/ROS process supervisors display progress promptly.
   std::setvbuf(stdout, nullptr, _IOLBF, 0);
   std::string cam_pipe = "tracking_front";
   std::string profile_ovr; ///< --profile voxl|flight|library (untagged records / deliberate re-scoring)
+  std::string config_path; ///< --config: the calibrator profile (ov_zcalib.yaml), the file the device reads
   bool selftest = false, quiet = false, joint_verbose = false;
   bool flight = false, have_cam_mode = false;
   // experiment knobs (-1 = keep library/profile default)
@@ -92,6 +110,7 @@ int main(int argc, char **argv) {
   int eoa_ovr = -1; // --export-on-accept {0|1}: within-binary A/B of the deferred-export mechanism
   int cam_mode = 1; // refine by default (plan decision); --cam-mode 0 pins the existing intrinsics
   double tr_hw = 0.0, max_sec = 0.0, grav_mag = 9.80665;
+  bool have_grav = false;
   // vcc mechanical seed for --voxl (RPY_parent_to_child intrinsic-XYZ [deg], T_child_wrt_parent [m])
   // Built-in LAST-RESORT reference (one SKU's front-cam nominals). The real
   // reference comes from the log's own etc/modalai/extrinsics.conf (the log is
@@ -128,6 +147,12 @@ int main(int argc, char **argv) {
     auto arg = [&](const char *n) { return !std::strcmp(argv[i], n); };
     if (arg("--replay") && i + 1 < argc)
       replay_path = argv[++i];
+    else if (arg("--stream") && i + 1 < argc)
+      stream_record = argv[++i];
+    else if (arg("--stop-when-ready"))
+      stop_when_ready = true;
+    else if (arg("--features") && i + 1 < argc)
+      stream_features = std::atoi(argv[++i]);
     else if (arg("--voxl") && i + 1 < argc)
       voxl_dir = argv[++i];
     else if (arg("--ext-rpy") && i + 3 < argc) {
@@ -140,8 +165,11 @@ int main(int argc, char **argv) {
       ext_t[1] = std::atof(argv[++i]);
       ext_t[2] = std::atof(argv[++i]);
       have_ext_t = true;
-    } else if (arg("--grav") && i + 1 < argc)
+    } else if (arg("--grav") && i + 1 < argc) {
       grav_mag = std::atof(argv[++i]);
+      have_grav = true;
+    } else if (arg("--config") && i + 1 < argc)
+      config_path = argv[++i];
     else if (arg("--noise") && i + 4 < argc) {
       // sigma_w sigma_wb sigma_a sigma_ab (continuous-time densities). The
       // platform kalibr chains ship INFLATED values (5x white / 10x RW) for
@@ -266,7 +294,7 @@ int main(int argc, char **argv) {
     ReportMeta meta;
     meta.source_kind = source;
     meta.source_path = path;
-    meta.tracker = source == "log" ? "TrackKLT" : "none (record)";
+    meta.tracker = (source == "log" || source == "stream") ? "TrackKLT" : "none (record)";
     meta.binary = argv[0];
     meta.out_yaml = out_yaml;
     meta.record_path = record;
@@ -407,6 +435,66 @@ int main(int argc, char **argv) {
   const bool any_ovr = have_imu_seed || have_tg || have_noise_ovr || have_seed_rot || have_seed_pos || have_seed_td;
   const CalibSessionRunner::SeedOverride *ovr_p = any_ovr ? &ovr : nullptr;
 
+  // ---- --config: the calibrator profile (ov_zcalib.yaml), the SAME file the device server reads.
+  // It sets the session shape (its 'profile' key; absent = this input's own default), what is
+  // seeded versus earned, what may be estimated, the calibration weights and the live
+  // collection targets. Explicit flags still win: they are applied after it. ----
+  CalibProfile profile;
+  const bool have_config = !config_path.empty();
+  if (have_config) {
+    if (!profile_ovr.empty() || flight) {
+      std::printf("--config sets the session shape with its 'profile' key; drop --profile/--flight\n");
+      return 1;
+    }
+    std::FILE *probe = std::fopen(config_path.c_str(), "rb");
+    if (!probe) {
+      std::printf("cannot read --config %s: %s\n", config_path.c_str(), std::strerror(errno));
+      return 1;
+    }
+    std::fclose(probe);
+  }
+  // Load the profile and take its session shape, keeping what only the command line describes.
+  auto use_profile = [&](const char *absent_base, SessionConfig &c) -> const char * {
+    if (!load_calib_profile(config_path, profile, absent_base)) {
+      std::printf("invalid --config %s (see the error above)\n", config_path.c_str());
+      return nullptr;
+    }
+    const SessionConfig host = c;
+    c = profile.session;
+    c.out_yaml = host.out_yaml;
+    c.verbose = host.verbose;
+    c.joint.verbose = host.joint.verbose;
+    if (have_cam_mode)
+      c.cam_mode = cam_mode;
+    c.collect_min_eig = profile.collect_min_eig; // the live early-cutover target
+    if (!profile.cpu_performance_mode || !profile.record_session)
+      std::printf("[cfg] cpu_performance_mode and record_session are device settings; this host engine ignores them\n");
+    SessionConfig scratch;
+    return apply_profile_tag(scratch, calib_profile_tag(profile.base), -1);
+  };
+  // A live stream or VOXL log carries no extrinsic chain: an axis the profile seeds needs its value.
+  auto unbound_seed = [&]() -> const char * {
+    if (profile.seed.extrinsic_rotation && !have_seed_rot)
+      return "seed_extrinsic_rotation needs --seed-rot";
+    if (profile.seed.extrinsic_position && !have_seed_pos)
+      return "seed_extrinsic_position needs --seed-pos";
+    if (profile.seed.time_offset && !have_seed_td)
+      return "seed_time_offset needs --seed-td";
+    return nullptr;
+  };
+  // The profile's seed policy over the input's own values; the explicit per-block seeds follow.
+  auto profile_seed = [&](std::vector<std::string> names) -> CalibSessionRunner::SeedPrepare {
+    if (!have_config)
+      return nullptr;
+    return [&profile, &have_grav, &grav_mag, names](SessionSeed &seed, std::string &reason) {
+      if (!apply_calib_profile_seed(profile, seed, names, reason))
+        return false;
+      if (have_grav)
+        seed.calib.grav_mag = grav_mag; // explicit --grav wins over gravity_mag
+      return true;
+    };
+  };
+
 
   if (!voxl_dir.empty()) {
 #ifdef DISABLE_TRACK_KLT
@@ -425,10 +513,21 @@ int main(int argc, char **argv) {
     // (voxl-open-vins-server --calibrate), so host studies and device
     // sessions can never drift apart. Evidence trail for every value is
     // in-header.
-    apply_voxl_profile(cfg);
-    if (flight) {
-      apply_flight_overlay(cfg, /*set_cam_mode0=*/!have_cam_mode);
-      std::printf("[voxl] FLIGHT profile overlay active (pinned gates; cam_mode=%d)\n", cfg.cam_mode);
+    const char *voxl_pname = flight ? "voxl+flight" : "voxl";
+    if (have_config) {
+      voxl_pname = use_profile("bench", cfg); // the VOXL ingest's own shape unless the file names one
+      if (!voxl_pname)
+        return 1;
+      if (const char *unbound = unbound_seed()) {
+        std::printf("--config: %s (the VOXL ingest starts blind)\n", unbound);
+        return 1;
+      }
+    } else {
+      apply_voxl_profile(cfg);
+      if (flight) {
+        apply_flight_overlay(cfg, /*set_cam_mode0=*/!have_cam_mode);
+        std::printf("[voxl] FLIGHT profile overlay active (pinned gates; cam_mode=%d)\n", cfg.cam_mode);
+      }
     }
     SessionSeed seed;
     if (!VoxlLogFeeder::load_seed_intrinsics(voxl_dir, cam_pipe, seed))
@@ -493,18 +592,20 @@ int main(int argc, char **argv) {
     apply_cli_overrides(cfg);
     // The record carries the config it ran under, so --replay of this bin
     // reproduces THIS session exactly instead of scoring library defaults.
-    seed.profile = flight ? SessionProfile::VOXL_FLIGHT : SessionProfile::VOXL;
+    seed.profile = have_config ? calib_profile_tag(profile.base)
+                   : flight    ? SessionProfile::VOXL_FLIGHT
+                               : SessionProfile::VOXL;
     seed.cam_mode = cfg.cam_mode;
     if (!VoxlLogFeeder::convert(voxl_dir, cam_pipe, seed, rec, max_sec, 150, &mean_exp_s))
       return 1;
     SessionReport rep;
-    if (!CalibSessionRunner::run_replay(rec, cfg, rep, ovr_p)) {
+    if (!CalibSessionRunner::run_replay(rec, cfg, rep, ovr_p, profile_seed({cam_pipe}))) {
       std::printf("replay of the converted record failed: %s\n", rep.abort_reason.c_str());
-      save_report(rep, "log", voxl_dir, flight ? "voxl+flight" : "voxl", rec);
+      save_report(rep, "log", voxl_dir, voxl_pname, rec);
       return 1;
     }
     print_report(rep);
-    if (!save_report(rep, "log", voxl_dir, flight ? "voxl+flight" : "voxl", rec))
+    if (!save_report(rep, "log", voxl_dir, voxl_pname, rec))
       return 3;
     // deltas vs the extrinsics.conf REFERENCE (the evaluation truth; NOT seeded)
     const Eigen::Matrix3d R_est = ov_core::quat_2_Rot(rep.committed.cams[0].q_ItoC);
@@ -583,6 +684,188 @@ int main(int argc, char **argv) {
 #endif // DISABLE_TRACK_KLT
   }
 
+  if (!stream_record.empty()) {
+#ifdef DISABLE_TRACK_KLT
+    std::printf("--stream is host-only (device build strips TrackKLT); live device sessions run in "
+                "voxl-open-vins-server --calibrate\n");
+    return 1;
+#else
+    // Live host session. The record is written as the data arrives (same
+    // CaptureCore/TrackKLT as ov_zcalib_track), so --replay of it reproduces
+    // this run; the runner is fed the identical RawImu/FrameObs stream.
+    const char *pname = nullptr;
+    if (have_config) {
+      pname = use_profile("library", cfg);
+      if (!pname)
+        return 1;
+      if (const char *unbound = unbound_seed()) {
+        std::printf("--config: %s (a live stream carries no extrinsic chain)\n", unbound);
+        return 1;
+      }
+    } else {
+      SessionProfile prof = SessionProfile::LIBRARY;
+      if (profile_ovr == "voxl")
+        prof = SessionProfile::VOXL;
+      else if (profile_ovr == "flight")
+        prof = SessionProfile::VOXL_FLIGHT;
+      else if (!profile_ovr.empty() && profile_ovr != "library") {
+        std::printf("unknown --profile '%s' (voxl|flight|library)\n", profile_ovr.c_str());
+        return 1;
+      }
+      pname = apply_profile_tag(cfg, prof, cam_mode);
+      if (!pname) {
+        std::printf("profile not supported by ov_zcalibrate\n");
+        return 1;
+      }
+    }
+    apply_cli_overrides(cfg);
+    using namespace ov_core::sensor_stream;
+    SessionReport rep;
+    std::unique_ptr<ov_zcalib::CaptureCore> core;
+    std::unique_ptr<CalibSessionRunner> runner;
+    bool stream_complete = false, record_ok = false;
+    try {
+      std::setvbuf(stdin, nullptr, _IOFBF, 1 << 20);
+      SensorStreamReader reader(stdin);
+      reader.read_header();
+      std::vector<StreamCamera> cameras;
+      StreamRecord record = reader.next();
+      while (record == StreamRecord::Camera) {
+        cameras.push_back(reader.camera());
+        record = reader.next();
+      }
+      if (cameras.empty())
+        throw std::runtime_error("the stream declares no cameras");
+      std::vector<ov_zcalib::CaptureCore::CameraTiming> timing(cameras.size());
+      for (const auto &c : cameras) {
+        if (c.cam >= cameras.size())
+          throw std::runtime_error("camera ids must be contiguous from 0");
+        timing[c.cam] = {c.readout_s, 0.0, false};
+      }
+      ImuNoise noise;
+      if (have_noise_ovr) {
+        noise.sigma_w = noise_ovr[0];
+        noise.sigma_wb = noise_ovr[1];
+        noise.sigma_a = noise_ovr[2];
+        noise.sigma_ab = noise_ovr[3];
+      } else if (have_config) {
+        apply_named_calib_noise(profile, noise); // the record header carries the weights this session uses
+      }
+      core = std::make_unique<ov_zcalib::CaptureCore>(stream_record, timing, stream_features, noise);
+      for (const auto &c : cameras) {
+        if (c.fx <= 0 || c.fy <= 0)
+          throw std::runtime_error("camera " + std::to_string(c.cam) + " (" + c.name + ") has no intrinsics");
+        core->configure(c.width, c.height, {c.fx, c.fy, c.cx, c.cy}, c.distortion,
+                        c.model == StreamModel::Equidistant ? "equidistant" : "plumb_bob", c.cam);
+      }
+      if (!core->ready())
+        throw std::runtime_error("cameras could not be configured");
+      SessionSeed seed = core->seed();
+      seed.cam_mode = cfg.cam_mode;
+      if (have_config) {
+        std::vector<std::string> names(cameras.size());
+        for (const auto &c : cameras)
+          names[c.cam] = c.name;
+        std::string reason;
+        if (!profile_seed(names)(seed, reason))
+          throw std::runtime_error("--config: " + reason);
+      }
+      CalibSessionRunner::apply_seed_override(seed, ovr_p);
+      runner = std::make_unique<CalibSessionRunner>(cfg, seed);
+      std::printf("[live] profile %s (cam_mode %d); %zu camera(s); recording %s\n", pname, cfg.cam_mode,
+                  cameras.size(), stream_record.c_str());
+
+      auto state_name = [](RunnerState st) {
+        switch (st) {
+        case RunnerState::SETTLE: return "SETTLE";
+        case RunnerState::BOOTSTRAP: return "BOOTSTRAP";
+        case RunnerState::COLLECT: return "COLLECT";
+        case RunnerState::THERMAL_HOLD: return "THERMAL_HOLD";
+        case RunnerState::SOLVE_REFINE: return "SOLVE_REFINE";
+        case RunnerState::VERIFY: return "VERIFY";
+        case RunnerState::COMMIT: return "COMMIT";
+        case RunnerState::DONE: return "DONE";
+        case RunnerState::ABORT: return "ABORT";
+        }
+        return "UNKNOWN";
+      };
+      double last_status = -1e300;
+      // track_rate_hz: hand the tracker at most this many frames per second per camera (the
+      // 10% slack keeps every frame of a stream already at that rate). collect_budget_s: a
+      // live stream has no EOF, so collection ends by itself after this long.
+      const double track_period = have_config && profile.track_rate_hz > 0.0 ? 1.0 / profile.track_rate_hz : 0.0;
+      std::vector<double> last_tracked(cameras.size(), -1e300);
+      double collect_start = -1.0;
+      for (; record != StreamRecord::End; record = reader.next()) {
+        if (record == StreamRecord::Camera)
+          throw std::runtime_error("camera records must precede sensor data");
+        double now = 0.0;
+        if (record == StreamRecord::Imu) {
+          const StreamImu &s = reader.imu();
+          RawImu sample;
+          sample.timestamp = now = s.t;
+          sample.wm << s.w[0], s.w[1], s.w[2];
+          sample.am << s.a[0], s.a[1], s.a[2];
+          sample.temp_c = std::isfinite(s.temperature_c) ? s.temperature_c : 0.0;
+          core->imu(sample);
+          runner->feed_imu(sample);
+        } else {
+          StreamFrame &f = reader.frame();
+          if (f.cam >= cameras.size())
+            throw std::runtime_error("frame for undeclared camera " + std::to_string(f.cam));
+          if (track_period > 0.0 && f.t - last_tracked[f.cam] < 0.9 * track_period)
+            continue;
+          last_tracked[f.cam] = f.t;
+          const cv::Mat gray(f.height, f.width, CV_8UC1, f.pixels.data());
+          now = f.t;
+          runner->feed_frame(core->image(gray, f.t, f.cam, double(f.exposure_s)));
+        }
+        const RunnerState st = runner->state();
+        if (st == RunnerState::ABORT || st == RunnerState::DONE)
+          break; // the runner ended the session itself (e.g. bootstrap timeout)
+        const bool collecting = st == RunnerState::COLLECT || st == RunnerState::THERMAL_HOLD;
+        if (collecting && collect_start < 0.0)
+          collect_start = now;
+        if (have_config && collecting && now - collect_start >= profile.collect_budget_s) {
+          std::printf("[live] collection budget %.0f s reached: ending collection\n", profile.collect_budget_s);
+          break;
+        }
+        if (now - last_status >= 1.0) {
+          last_status = now;
+          const CalibSessionRunner::CollectStatus cs = collecting ? runner->collect_status()
+                                                                  : CalibSessionRunner::CollectStatus();
+          std::printf("[live] t=%.1f state=%s retained=%d fusable=%d min_eig=%.3e ready=%d prompt=%s\n",
+                      now, state_name(st), cs.n_retained, cs.n_fusable, cs.min_eig, cs.ready ? 1 : 0,
+                      runner->report().prompt.c_str());
+          if (collecting && cs.ready && stop_when_ready) {
+            std::printf("[live] information target met: ending collection\n");
+            break;
+          }
+        }
+      }
+      stream_complete = true;
+    } catch (const std::exception &error) {
+      std::printf("[live] stream error: %s\n", error.what());
+      if (runner)
+        runner->abort(std::string("live stream failed: ") + error.what());
+    }
+    if (core)
+      record_ok = core->close();
+    if (!runner) {
+      rep.final_state = RunnerState::ABORT;
+      rep.abort_reason = "live stream ended before the cameras were configured";
+    } else {
+      if (stream_complete && !record_ok)
+        runner->abort("the session record could not be completed");
+      rep = runner->finish();
+    }
+    print_report(rep);
+    if (!save_report(rep, "stream", "stdin", pname, stream_record))
+      return 3;
+    return rep.final_state == RunnerState::DONE ? 0 : 2;
+#endif
+  }
+
   if (!replay_path.empty()) {
     // The record is SELF-DESCRIBING: rebuild the producing session's profile
     // from its header before solving, so a device session
@@ -594,6 +877,28 @@ int main(int argc, char **argv) {
     if (!read_session_header(replay_path, hdr)) {
       std::printf("cannot read session header %s\n", replay_path.c_str());
       return 1;
+    }
+    if (have_config) {
+      const char *recorded = calib_profile_base(hdr.profile);
+      if (!recorded) {
+        std::printf("euroc-tagged records are not supported by ov_zcalibrate\n");
+        return 1;
+      }
+      const char *pname = use_profile(recorded, cfg); // a file without 'profile' keeps the record's
+      if (!pname)
+        return 1;
+      std::printf("[replay] profile: %s (cam_mode %d) -- from --config %s\n", pname, cfg.cam_mode, config_path.c_str());
+      SessionReport rep;
+      apply_cli_overrides(cfg);
+      if (!CalibSessionRunner::run_replay(replay_path, cfg, rep, ovr_p, profile_seed({}))) {
+        std::printf("replay failed for %s: %s\n", replay_path.c_str(), rep.abort_reason.c_str());
+        save_report(rep, "record", replay_path, pname, replay_path);
+        return 1;
+      }
+      print_report(rep);
+      if (!save_report(rep, "record", replay_path, pname, replay_path))
+        return 3;
+      return rep.final_state == RunnerState::DONE ? 0 : 2;
     }
     SessionProfile prof = hdr.profile;
     const bool tagged = (hdr.profile != SessionProfile::LIBRARY);
@@ -633,8 +938,9 @@ int main(int argc, char **argv) {
     return rep.final_state == RunnerState::DONE ? 0 : 2;
   }
 
-  std::printf("usage: ov_zcalibrate --replay <session.bin> | --voxl <log_dir> | --selftest [options]\n");
+  std::printf("usage: ov_zcalibrate --replay <session.bin> | --voxl <log_dir> | --stream <session.bin> | --selftest [options]\n");
   std::printf("       --out <yaml> --report-json <json> --cam-mode {0|1|2} --solve-budget-s <s> --threads <n>\n");
+  std::printf("       --config <ov_zcalib.yaml>  the calibrator profile the device reads (explicit flags still win)\n");
   std::printf("(live device sessions run in-process: voxl-open-vins-server --calibrate)\n");
   return 1;
 }

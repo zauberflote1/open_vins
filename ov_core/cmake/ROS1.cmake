@@ -1,3 +1,9 @@
+# $ORIGIN is ELF-only; Mach-O resolves the same relative path through @loader_path
+if (APPLE)
+    set(OV_ORIGIN "@loader_path")
+else ()
+    set(OV_ORIGIN "\$ORIGIN")
+endif ()
 cmake_minimum_required(VERSION 3.5)
 
 # Find ROS build system
@@ -84,10 +90,16 @@ endif()
 if (NOT DISABLE_TRACK_KLT)
     list(APPEND LIBRARY_SOURCES src/track/TrackKLT.cpp)
 endif()
+if (OV_USE_LIBRETRACKCL)
+    list(APPEND LIBRARY_SOURCES src/track/libretrackcl/libretrackcl.cpp src/track/TrackLibreCL.cpp)
+endif()
 file(GLOB_RECURSE LIBRARY_HEADERS "src/*.h")
 add_library(ov_core_lib SHARED ${LIBRARY_SOURCES} ${LIBRARY_HEADERS})
 target_compile_definitions(ov_core_lib PUBLIC ${OV_EIGEN_ABI_DEFINITIONS}
-    HAVE_OPENCL=${OV_USE_MODAL_FLOW} OV_HAVE_MODAL_FLOW=${OV_USE_MODAL_FLOW})
+    HAVE_OPENCL=${OV_USE_MODAL_FLOW} OV_HAVE_MODAL_FLOW=${OV_USE_MODAL_FLOW} OV_HAVE_LIBRETRACKCL=${OV_USE_LIBRETRACKCL})
+if (OV_USE_LIBRETRACKCL)
+    target_link_libraries(ov_core_lib OpenCL::OpenCL)
+endif()
 if (OV_USE_MODAL_FLOW)
     target_include_directories(ov_core_lib PUBLIC ${OpenCL_INCLUDE_DIRS} ${MODAL_FLOW_INCLUDE_DIR})
 endif()
@@ -100,7 +112,7 @@ install(TARGETS ov_core_lib
 )
 if (OV_MODAL_FLOW_HOST)
     # The harness library is installed beside ov_core_lib; find it without LD_LIBRARY_PATH.
-    set_property(TARGET ov_core_lib APPEND PROPERTY INSTALL_RPATH "$ORIGIN")
+    set_property(TARGET ov_core_lib APPEND PROPERTY INSTALL_RPATH "${OV_ORIGIN}")
     ov_modal_flow_host_install(${CATKIN_PACKAGE_LIB_DESTINATION} ${CATKIN_PACKAGE_BIN_DESTINATION}
             ${CATKIN_GLOBAL_INCLUDE_DESTINATION})
 endif ()

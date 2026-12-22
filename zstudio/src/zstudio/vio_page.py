@@ -16,17 +16,19 @@ import numpy as np
 from PyQt5.QtCore import Qt, QTimer, QUrl, pyqtSignal
 from PyQt5.QtGui import QDesktopServices
 from PyQt5.QtWidgets import (
+    QAbstractScrollArea,
     QMenu,
     QStackedWidget,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
-    QFormLayout,
+    QHBoxLayout,
     QListWidget,
     QListWidgetItem,
     QPlainTextEdit,
     QScrollArea,
+    QSizePolicy,
     QSplitter,
     QTabWidget,
     QVBoxLayout,
@@ -39,6 +41,7 @@ from .model import POINT_DTYPE, Frame
 from .vioview import VioView, camera_poses
 from .widgets import (
     CameraGrid,
+    Expander,
     Segmented,
     TransportBar,
     AMBER,
@@ -49,6 +52,8 @@ from .widgets import (
     Card,
     FeatureView,
     button,
+    check_item,
+    field,
     jpl_rotation,
     label,
     pill,
@@ -56,8 +61,21 @@ from .widgets import (
     set_pill_color,
 )
 
+# Bags recorded from the live D455 on this page.
+BAG_FOLDER = Path.home() / "ov_zcalib_sessions" / "bags"
+
 # A hand-held / drone log moving faster than this is a diverged estimate, not motion.
 DIVERGED_SPEED = 30.0
+# Live sources (D455 direct) are handheld or on ground robots: a faster estimate,
+# or a position uncertainty this large, has lost the scene. The live run restarts.
+LIVE_DIVERGED_SPEED = 10.0  # m/s
+LIVE_DIVERGED_SIGMA = 10.0  # m
+# A hand-held estimate that diverges slowly (an unestimated accelerometer bias integrating into
+# velocity) never reached 10 m/s: one live run walked away at 3-8 m/s for a minute, to 229 m.
+# Faster than walking for this long, or an accelerometer bias this large, is divergence too.
+LIVE_SUSTAINED_SPEED = 3.0  # m/s
+LIVE_SUSTAINED_S = 2.0  # s
+LIVE_DIVERGED_BA = 0.6  # m/s^2
 
 SPEEDS = (
     ("As fast as possible", 0.0),
@@ -77,6 +95,40 @@ def _get(record, *names, default=None):
 
 # ov_msckf VioManagerOptions defaults for grid_x / grid_y.
 OPENVINS_GRID = (5, 5)
+NO_CONFIG = "Run VIO generates the configuration from this setup."
+MIN_IMU_HZ = 100.0  # below this OpenVINS' propagation between frames degrades
+KEEP_INPUT_RUNS = 3  # live runs whose input stream is kept (video is ~9 MB/s)
+
+
+def preset_summary(name):
+    """The first line of a preset's header comment ("Intel RealSense D455, ..."), or ""."""
+    try:
+        from .vioconfig import template_path
+
+        text = (Path(template_path(name)) / "estimator_config.yaml").read_text(encoding="utf-8")
+    except Exception:
+        return ""
+    for line in text.splitlines()[1:12]:
+        line = line.strip()
+        if not line:
+            continue
+        if not line.startswith("#"):
+            return ""
+        summary = line.lstrip("#").strip()
+        if summary:
+            return summary
+    return ""
+
+
+def _frame_period(cam, recent=64):
+    """Median frame interval of a camera stream over its last ``recent`` frames.
+
+    Bounded so a live stream that keeps growing costs the same on every refresh.
+    0 when the stream has fewer than two frames.
+    """
+    if len(cam) < 2:
+        return 0.0
+    return float(np.median(np.diff(cam.times[-(recent + 1) :])))
 
 
 class VioResults:
@@ -193,19 +245,34 @@ class VioPage(QWidget):
         self.status = pill("NO LOG", MUTED)
         self.title = label("Open a log to run OpenVINS on it", 13, bold=True)
         self.subtitle = label(
-            "ROS-free replay through ov_msckf_replay. CPU TrackKLT by default; no libmodal-flow required.",
+            "OpenVINS on this data: check the setup, then run. The trajectory, tracks and plots "
+            "follow the playhead.",
             9,
             MUTED,
         )
         self.subtitle.setWordWrap(True)
         self.run_button = button("Run VIO", self.start, "play", True)
+        # Shown when a live source became ready while another run was active.
+        self.live_button = button("Use live D455", self._use_live, "play")
+        self.live_button.hide()
+        self._pending_live = None
         self.stop_button = button("Stop", self.stop, "stop")
         self.stop_button.setEnabled(False)
         self.save_button = button("Save trajectory…", self.save_trajectory, "download")
+        # Live D455: record the camera + IMU into a ROS 2 bag, with or without a VIO run.
+        self.recorder = None
+        self.record_button = button("Record bag", self.toggle_recording, "record")
+        self.record_button.setToolTip(
+            "Record the live D455 images, IMU, camera_info and /tf_static into a ROS 2 bag "
+            f"under {BAG_FOLDER}"
+        )
+        self.record_button.hide()
+        self.record_timer = QTimer(self)
+        self.record_timer.timeout.connect(self._record_tick)
         self.folder_button = button("Run folder", self.open_folder, "folder")
         titles = QVBoxLayout()
         titles.setSpacing(3)
-        titles.addLayout(row(self.status, self.title, None))
+        titles.addLayout(row(self.status, self.title, None, self.live_button))
         titles.addWidget(self.subtitle)
         more = button("More", None)
         menu = QMenu(more)
@@ -215,7 +282,9 @@ class VioPage(QWidget):
         more.setMenu(menu)
         self.save_button.hide()
         self.folder_button.hide()
-        head.box.addLayout(row(titles, None, more, self.stop_button, self.run_button))
+        head.box.addLayout(
+            row(titles, None, more, self.record_button, self.stop_button, self.run_button)
+        )
         layout.addWidget(head)
         self.transport = TransportBar()
         self.playback_rate = (
@@ -346,53 +415,116 @@ class VioPage(QWidget):
 
     # -- setup panel -------------------------------------------------------------
     def _setup_panel(self):
-        card = Card(margins=14)
-        card.box.addWidget(label("Setup", 12, bold=True))
-        form = QFormLayout()
-        form.setSpacing(10)
-        self.cameras = QListWidget()
-        self.cameras.setMinimumHeight(110)
-        self.cameras.itemChanged.connect(lambda *_: self._setup_changed())
-        form.addRow("Cameras", self.cameras)
-        self.imu_box = QComboBox()
-        form.addRow("IMU", self.imu_box)
-        self.template = QComboBox()
-        form.addRow("Template", self.template)
-        self.template_cameras = QCheckBox("Template calibration")
-        self.template_cameras.setToolTip(
-            "For logs recorded by the device the preset describes (e.g. a EuRoC bag with euroc_mav) or logs without "
-            "CameraInfo: keep the template's intrinsics, T_imu_cam and IMU intrinsics; only topics are rewritten."
+        """What to run on: readiness first, the essential choices, the rest under Advanced."""
+        card = Card(margins=16)
+        card.box.setSpacing(14)
+        card.box.addWidget(label("Setup", 13, bold=True))
+        self.readiness = QVBoxLayout()
+        self.readiness.setSpacing(4)
+        card.box.addLayout(self.readiness)
+        self.live_tip = label(
+            "Live: hold the camera steady, or set it down, for about 2 s, then move it. Putting it "
+            "down again holds the estimate.",
+            8.5,
+            MUTED,
         )
-        self.template_cameras.toggled.connect(lambda *_: self._refresh_camera_items())
-        form.addRow("", self.template_cameras)
+        self.live_tip.setWordWrap(True)
+        self.live_tip.hide()
+        card.box.addWidget(self.live_tip)
+        self.cameras = QListWidget()
+        self.cameras.setWordWrap(False)  # one row per camera; long names elide, full name in the tooltip
+        self.cameras.setTextElideMode(Qt.ElideMiddle)
+        self.cameras.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)  # elide, never scroll sideways
+        self.cameras.setUniformItemSizes(True)
+        self.cameras.setSizeAdjustPolicy(QAbstractScrollArea.AdjustToContents)
+        # Fixed: an expanding list would make its whole field soak up the panel's spare height.
+        self.cameras.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.cameras.itemChanged.connect(lambda *_: self._setup_changed())
+        card.box.addWidget(field("Cameras", self.cameras))
+        self.imu_box = QComboBox()
+        self.imu_box.currentIndexChanged.connect(lambda *_: self._setup_changed())
+        card.box.addWidget(field("IMU", self.imu_box))
+        self.template = QComboBox()
+        self.template.currentIndexChanged.connect(lambda *_: self._template_changed())
+        self.template_field = field("Estimator preset", self.template, " ")
+        card.box.addWidget(self.template_field)
         self.tracker = QComboBox()
         self.tracker.setToolTip(
-            "CPU TrackKLT is the default. OpenCL TrackOCL appears when an ov_msckf_replay built with the libmodal-flow host harness is found."
+            "CPU TrackKLT is the default. OpenCL LibreTrackCL appears when ov_msckf_replay finds an OpenCL device "
+            "its kernels build on; OpenCL TrackOCL when it was built with the libmodal-flow host harness."
         )
         self.tracker.currentIndexChanged.connect(lambda *_: self._tracker_changed())
-        form.addRow("Tracker", self.tracker)
+        card.box.addWidget(field("Feature tracker", self.tracker))
+        self.gyro_prediction = QCheckBox("Predict tracks from the gyro")
+        self.gyro_prediction.setChecked(True)
+        self.gyro_prediction.toggled.connect(lambda *_: self._tracker_changed())
+        self.gyro_prediction_field = field(
+            "",
+            self.gyro_prediction,
+            "Each track starts where the gyro says the camera's rotation moved it, so fast turns stay "
+            "trackable. Off, tracks start from their last position, as with TrackKLT.",
+        )
+        self.gyro_prediction_field.setVisible(False)  # a LibreTrackCL setting
+        card.box.addWidget(self.gyro_prediction_field)
         self.start_time = QDoubleSpinBox()
         self.end_time = QDoubleSpinBox()
         for spin in (self.start_time, self.end_time):
             spin.setDecimals(2)
             spin.setSuffix(" s")
             spin.setRange(0, 1e7)
-        form.addRow("Start", self.start_time)
-        form.addRow("End", self.end_time)
+        span = QHBoxLayout()
+        span.setSpacing(8)
+        span.addWidget(self.start_time, 1)
+        span.addWidget(label("to", 9, MUTED))
+        span.addWidget(self.end_time, 1)
+        self.time_field = field("Time range", span, "The estimator starts at the first time.")
+        card.box.addWidget(self.time_field)
+
+        advanced = Expander("Advanced")
+        self.template_cameras = QCheckBox("Use the preset's camera calibration")
+        self.template_cameras.setToolTip(
+            "For logs recorded by the device the preset describes (e.g. a EuRoC bag with euroc_mav) or logs without "
+            "CameraInfo: keep the template's intrinsics, T_imu_cam and IMU intrinsics; only topics are rewritten."
+        )
+        self.template_cameras.toggled.connect(lambda *_: (self._refresh_camera_items(), self._setup_changed()))
+        advanced.body.addWidget(
+            field(
+                "",
+                self.template_cameras,
+                "For logs of the very device the preset describes, or logs without CameraInfo: "
+                "keeps the preset's intrinsics and camera-IMU transform.",
+            )
+        )
         self.speed = QComboBox()
         for text, value in SPEEDS:
             self.speed.addItem(text, value)
-        form.addRow("Playback", self.speed)
-        card.box.addLayout(form)
-        self.generate_button = button("Generate config", self.generate, "tune", True)
-        self.open_config_button = button("Open config…", self.open_config, "folder")
-        card.box.addWidget(self.generate_button)
-        self.open_config_button.hide()  # also in More
-        self.config_label = label("No configuration yet", 8, MUTED)
+        self.speed_field = field(
+            "Feed speed", self.speed, "How fast the log reaches the estimator; real time replays it as recorded."
+        )
+        advanced.body.addWidget(self.speed_field)
+        self.keep_input = QCheckBox("Keep each live run's input for replay")
+        self.keep_input.setChecked(True)
+        self.keep_input_field = field(
+            "",
+            self.keep_input,
+            f"input.ovss in the run folder (about 9 MB per second of video; the newest {KEEP_INPUT_RUNS} live runs "
+            "keep theirs): ov_msckf_replay config/estimator_config.yaml < input.ovss repeats the run.",
+        )
+        advanced.body.addWidget(self.keep_input_field)
+        self.generate_button = button("Preview configuration", self.generate, "tune")
+        self.open_config_button = button("Open configuration…", self.open_config, "folder")
+        advanced.body.addLayout(row(self.generate_button, self.open_config_button, None))
+        self.config_label = label(NO_CONFIG, 8.5, MUTED)
         self.config_label.setWordWrap(True)
         self.config_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        card.box.addWidget(self.config_label)
-        self.notes = label("", 8, AMBER)
+        advanced.body.addWidget(self.config_label)
+        # What the generator did (template, rates, kept values): details, not warnings.
+        self.config_notes = label("", 8.5, MUTED)
+        self.config_notes.setWordWrap(True)
+        self.config_notes.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        advanced.body.addWidget(self.config_notes)
+        card.box.addWidget(advanced)
+        self.notes = label("", 9, AMBER)
         self.notes.setWordWrap(True)
         card.box.addWidget(self.notes)
         card.box.addStretch()
@@ -415,6 +547,7 @@ class VioPage(QWidget):
         self.tracker.blockSignals(True)
         self.tracker.clear()
         binaries = self._binaries()
+        self._replay_found = bool(binaries)
         klt = next(
             (
                 p
@@ -427,7 +560,21 @@ class VioPage(QWidget):
             (p for p, caps in binaries if "ocl" in (caps or {}).get("trackers", [])),
             None,
         )
+        # advertised only by a build whose OpenCL device builds LibreTrackCL's kernels
+        libre, libre_device = next(
+            (
+                (p, caps.get("libretrackcl_device"))
+                for p, caps in binaries
+                if "libretrackcl" in (caps or {}).get("trackers", [])
+            ),
+            (None, None),
+        )
         self.tracker.addItem("CPU · TrackKLT (default)", ("klt", klt))
+        if libre:
+            self.tracker.addItem(
+                f"OpenCL · LibreTrackCL ({libre_device or 'OpenCL device'})",
+                ("libretrackcl", libre),
+            )
         if ocl:
             version = next(
                 (caps.get("modal_flow_version") for p, caps in binaries if p == ocl),
@@ -453,10 +600,16 @@ class VioPage(QWidget):
     def set_log(self, log):
         if self.run is not None and log is not self.log:
             self.stop()
+        if self.recorder is not None and log is not self.recorder.log:
+            self.stop_recording()
         self.log = log
+        self.record_button.setVisible(self.is_live)
+        self._populating = True  # one readiness refresh at the end, not one per widget
+        self._update_live_button()
         self.results = VioResults()
         self.run_grid = OPENVINS_GRID
         self.config_path = None
+        self.config_edited = False
         self.run_dir = None
         self.cameras.blockSignals(True)
         self.cameras.clear()
@@ -466,7 +619,8 @@ class VioPage(QWidget):
         self.view.status = ""
         self.plot.clear("Run VIO to plot the estimate")
         self.camera_view.set_frame(None, None)
-        self.config_label.setText("No configuration yet")
+        self.config_label.setText(NO_CONFIG)
+        self.config_notes.setText("")
         self.notes.setText("")
         enabled = log is not None and bool(log.imus) and bool(log.cameras)
         for widget in (self.run_button, self.generate_button, self.open_config_button):
@@ -477,9 +631,20 @@ class VioPage(QWidget):
             self.title.setText("Open a log to run OpenVINS on it")
             self.cameras.blockSignals(False)
             self._set_editor(None)
+            self._populating = False
+            self._refresh_readiness()
             return
         self.title.setText(f"{log.name} · {log.format_label}")
-        self.status.setText("READY" if enabled else "NEEDS IMU + CAMERA")
+        live = self.is_live
+        for widget in (self.start_time, self.end_time, self.speed):
+            widget.setEnabled(not live)
+        self.time_field.setVisible(not live)  # a live run starts now and runs until stopped
+        self.speed_field.setVisible(not live)
+        self.live_tip.setVisible(live)
+        self.run_button.setText("Run VIO live" if live else "Run VIO")
+        self.status.setText(
+            ("LIVE · READY" if live else "READY") if enabled else "NEEDS IMU + CAMERA"
+        )
         set_pill_color(self.status, TEAL if enabled else AMBER)
         with_intrinsics = sum(1 for cam in log.cameras if cam.intrinsics is not None)
         self.template_cameras.setChecked(with_intrinsics == 0 and bool(log.cameras))
@@ -506,6 +671,7 @@ class VioPage(QWidget):
             [c.camera or c.name for c in log.cameras], ("", "vio")
         )
         self._refresh_camera_items()
+        self._fit_camera_list()
         for imu in log.imus:
             self.imu_box.addItem(
                 f"{imu.name} · {1.0 / np.median(np.diff(imu.times)):.0f} Hz"
@@ -531,6 +697,112 @@ class VioPage(QWidget):
         self.range.set_bounds(log.start, max(log.end, log.start + 1e-3))
         self._set_editor(None)
         self._refresh_stats()
+        self._populating = False
+        self._template_changed()
+
+    def _fit_camera_list(self):
+        """As tall as its rows (up to a few), not a fixed block of empty list."""
+        rows = self.cameras.count()
+        height = sum(max(self.cameras.sizeHintForRow(i), 22) for i in range(rows))
+        self.cameras.setFixedHeight(min(150, max(height, 24) + 2 * self.cameras.frameWidth() + 8))
+
+    def _template_changed(self):
+        name = self.template.currentText()
+        summary = preset_summary(name) if name else ""
+        info = None
+        if name:
+            from .presets import calibration_info
+
+            info = calibration_info(name)
+        if info:
+            # A preset made from a calibration carries this unit's own camera + IMU values:
+            # use them instead of the source's factory ones (restored when switching away).
+            if not getattr(self, "_calibrated_preset", False):
+                self._cameras_before = self.template_cameras.isChecked()
+            self.template_cameras.setChecked(True)
+            summary = (
+                f"Calibrated by ov_zcalib on {str(info.get('created', ''))[:10]}"
+                + (f" from a {info['source']}" if info.get("source") else "")
+                + f"; uses its own camera calibration (base {info.get('base', '?')})."
+            )
+        elif getattr(self, "_calibrated_preset", False):
+            self.template_cameras.setChecked(getattr(self, "_cameras_before", False))
+        self._calibrated_preset = bool(info)
+        self.template_field.hint.setText(
+            summary or ("OpenVINS settings from config/" + name if name else "No preset found.")
+        )
+        self.template_field.hint.setVisible(True)
+        self._setup_changed()
+
+    def presets_changed(self, select=None):
+        """The preset list changed (a new one was created); ``select`` it when given."""
+        current = select or self.template.currentText()
+        self.template.blockSignals(True)
+        self.template.clear()
+        for name in self._templates():
+            self.template.addItem(str(name))
+        if current:
+            self.template.setCurrentText(current)
+        self.template.blockSignals(False)
+        self._template_changed()
+
+    def _refresh_readiness(self):
+        """What the run needs, met (✓), advisable (•) or missing (✕); Run waits for the ✕."""
+        while self.readiness.count():
+            item = self.readiness.takeAt(0)
+            if item.widget() is not None:
+                item.widget().hide()  # gone now, not when the deferred delete runs
+                item.widget().deleteLater()
+        if self.log is None or getattr(self, "_populating", False):
+            return
+        items = []
+        cameras = self.chosen_cameras()
+        if cameras:
+            items.append((True, f"{len(cameras)} camera{'s' if len(cameras) > 1 else ''} selected", False))
+        elif self.template_cameras.isChecked() or any(c.intrinsics for c in self.log.cameras):
+            items.append((False, "Check a camera to track", False))
+        else:
+            items.append((False, "No camera has intrinsics: use the preset's calibration (Advanced)", False))
+        imu = self.chosen_imu()
+        if imu is None:
+            items.append((False, "This data has no IMU", False))
+        else:
+            times = np.asarray(imu.times[-2000:], float)
+            rate = 1.0 / float(np.median(np.diff(times))) if len(times) > 1 else 0.0
+            fast = rate >= MIN_IMU_HZ
+            items.append(
+                (fast, f"IMU {rate:.0f} Hz" + ("" if fast else f" (OpenVINS wants {MIN_IMU_HZ:.0f} Hz or more)"), not fast)
+            )
+        preset = self.template.currentText()
+        items.append((bool(preset), f"Preset {preset}" if preset else "No estimator preset found", False))
+        if not getattr(self, "_replay_found", True):
+            items.append((False, "ov_msckf_replay not found: build ov_msckf", False))
+        for ok, text, hint in items:
+            self.readiness.addWidget(check_item(ok, text, hint))
+        blocked = any(not ok and not hint for ok, _text, hint in items)
+        if self.run is None:
+            self.run_button.setEnabled(not blocked)
+
+    def offer_live(self, log):
+        """A live source is ready (None: gone). Switch to it unless a run is active."""
+        self._pending_live = log
+        if log is not None and self.run is None:
+            self.set_log(log)
+        self._update_live_button()
+
+    def _use_live(self):
+        if self._pending_live is not None and self.run is None:
+            self.set_log(self._pending_live)
+
+    def _update_live_button(self):
+        pending = getattr(self, "_pending_live", None)
+        self.live_button.setVisible(pending is not None and self.log is not pending)
+        self.live_button.setEnabled(self.run is None)
+
+    @property
+    def is_live(self):
+        """True for a growing source (D455 direct): VIO runs on arriving data."""
+        return bool(getattr(self.log, "live", False))
 
     def set_inspection(self, inspection):
         self.inspection = inspection
@@ -581,7 +853,7 @@ class VioPage(QWidget):
             if not usable:
                 item.setCheckState(Qt.Unchecked)
             item.setToolTip(
-                ""
+                item.text()
                 if usable
                 else cam.intrinsics_problem
                 or f"missing intrinsics: {cam.intrinsics_expected or 'no CameraInfo'}; use the template's calibration or Open config…"
@@ -605,10 +877,23 @@ class VioPage(QWidget):
         )
 
     def _setup_changed(self):
-        if self.config_path is not None:
-            self.notes.setText(
-                "Camera selection changed: generate the configuration again before running."
-            )
+        if getattr(self, "_populating", False):
+            return
+        if self.config_path is not None and self.run is None:
+            if getattr(self, "config_edited", False):
+                self.notes.setText(
+                    "The setup changed after you edited the configuration: preview it again "
+                    "(Advanced) to start from the new setup, or run with your edits."
+                )
+            else:  # nothing hand-made to keep: the next run regenerates from the new setup
+                self.config_path = None
+                self.config_label.setText(NO_CONFIG)
+                self.config_notes.setText("")
+                self._set_editor(None)
+        self._refresh_readiness()
+
+    def _config_touched(self):
+        self.config_edited = True
 
     # -- configuration -------------------------------------------------------------
     def _set_editor(self, path, reference=None):
@@ -627,6 +912,13 @@ class VioPage(QWidget):
             self.editor.load_estimator_config(
                 str(path), reference=str(reference) if reference else None
             )
+            # an opened configuration's own choice shows (and is kept) on the checkbox
+            predict = self.editor.param_set.value("libretrackcl_gyro_prediction")
+            if predict is not None:
+                self.gyro_prediction.blockSignals(True)
+                self.gyro_prediction.setChecked(bool(predict))
+                self.gyro_prediction.blockSignals(False)
+            self.editor.changed.connect(self._config_touched)
             self.editor_layout.addWidget(self.editor)
         except Exception as error:
             self.editor = None
@@ -650,8 +942,13 @@ class VioPage(QWidget):
             )
             return
         try:
+            from .presets import calibrated_cameras_problem
             from .vioconfig import generate
 
+            template_cameras = self.template_cameras.isChecked()
+            mismatch = calibrated_cameras_problem(self.template.currentText(), cameras) if template_cameras else None
+            if mismatch:  # another camera's calibration would be wrong for these: use their own
+                template_cameras = False
             self.run_dir = self._new_run_dir()
             path, notes = generate(
                 self.log,
@@ -659,8 +956,11 @@ class VioPage(QWidget):
                 imu,
                 self.run_dir / "config",
                 template=self.template.currentText() or None,
-                template_cameras=self.template_cameras.isChecked(),
+                template_cameras=template_cameras,
             )
+            if mismatch:
+                notes = [f"{mismatch}: the selected cameras keep their own calibration"] + list(notes)
+                self.notify.emit(f"{mismatch}; the selected cameras keep their own calibration.", False)
         except Exception as error:
             self.notify.emit(
                 f"Could not generate the OpenVINS configuration: {error}", True
@@ -668,9 +968,12 @@ class VioPage(QWidget):
             return
         self.config_path = Path(path)
         self.config_label.setText(str(self.config_path))
-        self.notes.setText("\n".join(f"• {n}" for n in notes))
+        self.config_notes.setText("\n".join(f"• {n}" for n in notes))
+        self.notes.setText("")
+        self._rig_warnings()  # warnings about the data stay in view; generator notes go to Advanced
         self._set_editor(self.config_path, self._template_reference())
         self._tracker_changed()
+        self.config_edited = False  # generated (and use_gpu written), not hand-edited yet
         self.tabs.setCurrentIndex(1)
         self.notify.emit(
             f"Generated OpenVINS configuration for {len(cameras)} camera{'s' if len(cameras) > 1 else ''} in {self.run_dir}",
@@ -700,36 +1003,62 @@ class VioPage(QWidget):
                 "Using an existing configuration: its cameras must match the selected channels in order."
             )
             self._set_editor(self.config_path)
+            self.config_edited = True  # chosen by hand: never replaced by a regenerated one
+
+    # the gpu_tracker value of each OpenCL tracker the selector offers
+    GPU_TRACKERS = {"ocl": "modal_flow", "libretrackcl": "libretrackcl"}
 
     def _tracker_changed(self):
-        """Write use_gpu explicitly: some templates (voxl_sim) default it to true."""
+        """Write the tracker choice explicitly: some templates (voxl_sim) default use_gpu to true."""
         kind = (self.tracker.currentData() or ("klt", None))[0]
+        self.gyro_prediction_field.setVisible(kind == "libretrackcl")
         if self.editor is None or self.editor.param_set is None:
             return
-        pset = self.editor.param_set
-        wanted = kind == "ocl"
+        edited = getattr(self, "config_edited", False)  # an automatic edit, not the user's
         try:
-            if pset.get("use_gpu") is not None:
-                if pset.value("use_gpu") != wanted:
-                    pset.set("use_gpu", wanted)
-            else:
-                estimator = pset.file_for(self.config_path)
-                after = "use_klt" if estimator.get("use_klt") is not None else None
-                estimator.add(
-                    "use_gpu",
-                    wanted,
-                    "TrackOCL (libmodal-flow) when built with it; CPU TrackKLT otherwise",
-                    after=after,
+            self._write_param(
+                "use_gpu",
+                kind in self.GPU_TRACKERS,
+                "track on an OpenCL device (gpu_tracker picks which); CPU TrackKLT otherwise",
+                after="use_klt",
+            )
+            if kind in self.GPU_TRACKERS:
+                self._write_param(
+                    "gpu_tracker",
+                    self.GPU_TRACKERS[kind],
+                    "auto, libretrackcl or modal_flow (TrackOCL)",
+                    after="use_gpu",
                 )
+            if kind == "libretrackcl":
+                self._write_param(
+                    "libretrackcl_gyro_prediction",
+                    self.gyro_prediction.isChecked(),
+                    "start each track where the gyro predicts it",
+                    after="gpu_tracker",
+                )
+        finally:
+            self.config_edited = edited
+
+    def _write_param(self, key, value, comment, after=None):
+        pset, missing = self.editor.param_set, object()
+        try:
+            current = pset.value(key, missing)  # get() raises for a key the files lack
+            if current is not missing:
+                if current != value:
+                    pset.set(key, value)
+            else:
+                pset.file_for(self.config_path).add(key, value, comment, after=after)
                 pset.reindex()
             self.editor.set_param_set(pset)
         except Exception as error:
-            self.notify.emit(f"Could not set use_gpu: {error}", True)
+            self.notify.emit(f"Could not set {key}: {error}", True)
 
     # -- run -------------------------------------------------------------------------
-    def start(self):
+    def start(self, restart=False):
         if self.log is None or self.run is not None:
             return
+        if not restart:
+            self.live_restarts = 0
         if self.config_path is None:
             self.generate()
             if self.config_path is None:
@@ -744,20 +1073,40 @@ class VioPage(QWidget):
             self.results = VioResults()
             self.console.clear()
             self.run = VioRun()
-            self.run.start(
-                str(self.config_path),
-                self.log,
-                cameras,
-                imu,
-                binary=binary,
-                tum_path=str(
-                    (self.run_dir or self.config_path.parent) / "trajectory_tum.txt"
-                ),
-                realtime=float(self.speed.currentData() or 0.0),
-                start=self.start_time.value(),
-                end=self.end_time.value(),
-                on_line=self._line,
+            # A restarted live run keeps the diverged segment's trajectory for diagnosis.
+            tum_name = (
+                f"trajectory_tum_restart{self.live_restarts}.txt" if restart else "trajectory_tum.txt"
             )
+            tum_path = str((self.run_dir or self.config_path.parent) / tum_name)
+            if self.is_live:
+                input_path = None
+                if self.keep_input.isChecked():
+                    input_path = Path(tum_path).with_name(
+                        f"input_restart{self.live_restarts}.ovss" if restart else "input.ovss"
+                    )
+                self.run.start_live(
+                    str(self.config_path),
+                    self.log,
+                    cameras,
+                    imu,
+                    binary=binary,
+                    tum_path=tum_path,
+                    on_line=self._line,
+                    input_path=input_path,
+                )
+            else:
+                self.run.start(
+                    str(self.config_path),
+                    self.log,
+                    cameras,
+                    imu,
+                    binary=binary,
+                    tum_path=tum_path,
+                    realtime=float(self.speed.currentData() or 0.0),
+                    start=self.start_time.value(),
+                    end=self.end_time.value(),
+                    on_line=self._line,
+                )
         except Exception as error:
             self.run = None
             self.notify.emit(f"VIO could not start: {error}", True)
@@ -767,13 +1116,19 @@ class VioPage(QWidget):
         if cameras and self.cam_box.findText(cameras[0].name) >= 0:
             self.cam_box.setCurrentText(cameras[0].name)
         self.diverged = False
+        self._fast_since = None
         self.live = True
         self.live_check.setChecked(True)
         self.status.setText("INITIALIZING")
         set_pill_color(self.status, AMBER)
         self.run_button.setEnabled(False)
         self.stop_button.setEnabled(True)
-        self.view.status = "Waiting for the filter to initialize…"
+        self.view.status = (
+            "Hold the camera steady, or set it down, for about 2 s, then move it: OpenVINS starts "
+            "from a still moment."
+            if self.is_live
+            else "Waiting for the filter to initialize…"
+        )
         self.tabs.setCurrentIndex(0)
         self.timer.start(50)
 
@@ -781,6 +1136,80 @@ class VioPage(QWidget):
         if self.run is not None:
             self.run.stop()
             self._poll()
+
+    def _live_divergence(self, speed, now):
+        """Why the live estimate has diverged ("" while it has not)."""
+        sigma_pos = getattr(self, "_last_sigma_pos", None)
+        sigma = float(np.max(sigma_pos)) if sigma_pos is not None else 0.0
+        if speed > LIVE_DIVERGED_SPEED:
+            return f"speed {speed:.1f} m/s"
+        if sigma > LIVE_DIVERGED_SIGMA:
+            return f"position sigma {sigma:.1f} m"
+        ba = float(np.linalg.norm(self.results.ba[-1])) if self.results.ba else 0.0
+        if ba > LIVE_DIVERGED_BA:
+            return f"accelerometer bias {ba:.2f} m/s^2"
+        if speed > LIVE_SUSTAINED_SPEED:
+            since = getattr(self, "_fast_since", None)
+            if since is None or now < since:
+                self._fast_since = since = now
+            if now - since >= LIVE_SUSTAINED_S:
+                return f"speed above {LIVE_SUSTAINED_SPEED:g} m/s for {now - since:.1f} s"
+        else:
+            self._fast_since = None
+        return ""
+
+    def _restart_live(self, run, why):
+        """A live run diverged: restart the estimator on the arriving data."""
+        if run is not self.run or not self.is_live:
+            return
+        self.timer.stop()
+        run.stop()
+        self._keep_log(run)
+        self.live_restarts = getattr(self, "live_restarts", 0) + 1
+        self.run = None
+        self.start(restart=True)
+        if self.run is not None:
+            self.console.appendPlainText(
+                f"[vio] diverged ({why}); estimator restarted ({self.live_restarts} so far)"
+            )
+            self.notes.setText(
+                f"Diverged ({why}) and restarted {self.live_restarts}x. Hold the camera steady for "
+                "about 2 s to re-initialize; avoid fast rotation in dim light (motion blur)."
+            )
+        self.notify.emit(f"Live VIO diverged ({why}); restarted the estimator.", True)
+
+    def _keep_log(self, run):
+        """The estimator log beside the run's trajectory (and input, for a live run)."""
+        folder = self.run_dir or (self.config_path.parent if self.config_path else None)
+        if folder is None:
+            return
+        restarts = getattr(self, "live_restarts", 0)
+        name = f"estimator_restart{restarts}.log" if restarts else "estimator.log"
+        text = self.console.toPlainText()
+        copy = getattr(run, "input_copy", None)
+        if copy is not None and copy.failed:
+            text += f"\n[vio] the input copy stopped early: {copy.failed}"
+        try:
+            (Path(folder) / name).write_text(text + "\n", encoding="utf-8")
+        except OSError:
+            return
+        if copy is not None:
+            self._prune_inputs(Path(folder).parent)
+
+    @staticmethod
+    def _prune_inputs(root):
+        """Keep the input streams of the newest KEEP_INPUT_RUNS live runs under ``root``."""
+        runs = sorted(
+            {path.parent for path in root.glob("*/input*.ovss")},
+            key=lambda folder: max(p.stat().st_mtime for p in folder.glob("input*.ovss")),
+            reverse=True,
+        )
+        for folder in runs[KEEP_INPUT_RUNS:]:
+            for path in folder.glob("input*.ovss"):
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
 
     def _line(self, text):
         self._pending_lines = getattr(self, "_pending_lines", [])
@@ -801,11 +1230,14 @@ class VioPage(QWidget):
         for text in getattr(self, "_pending_lines", [])[:]:
             self.console.appendPlainText(text.rstrip("\n"))
         self._pending_lines = []
+        if self.is_live:  # the timeline grows with the source
+            self.range.set_bounds(self.log.start, max(self.log.end, self.log.start + 1e-3))
         changed = False
         for record in run.poll():
             kind = type(record).__name__
             if kind == "VioState":
                 self.results.add_state(record)
+                self._last_sigma_pos = getattr(record, "sigma_pos", None)
                 changed = True
             elif kind == "VioPoints":
                 self.results.add_points(record)
@@ -824,8 +1256,16 @@ class VioPage(QWidget):
             t, p = self.results.arrays()
             self.view.set_run(t, p, self.results.R, self.results.cams)
             if self.live:
-                self.seek.emit(float(t[-1]))
+                if self.is_live:  # no window timeline: refresh() below draws up to here
+                    self.range.set_playhead(float(t[-1]))
+                else:
+                    self.seek.emit(float(t[-1]))
             speed = float(np.linalg.norm(self.results.v[-1])) if self.results.v else 0.0
+            if self.is_live and self.results.initialized_at is not None and not getattr(self, "diverged", False):
+                why = self._live_divergence(speed, float(t[-1]))
+                if why:
+                    self.diverged = True
+                    QTimer.singleShot(0, lambda run=run, why=why: self._restart_live(run, why))
             if speed > DIVERGED_SPEED and not getattr(self, "diverged", False):
                 self.diverged = True
                 self.notes.setText(
@@ -857,10 +1297,12 @@ class VioPage(QWidget):
                 )
             self.run_button.setEnabled(True)
             self.stop_button.setEnabled(False)
+            self.live_button.setEnabled(True)
             self.last_run = run
             summary = getattr(run, "summary", None)
             if summary:
                 self.console.appendPlainText(f"[vio] summary: {summary}")
+            self._keep_log(run)
             missing = getattr(run, "missing_keys", None)
             error = getattr(run, "error", None)
             if missing:
@@ -888,11 +1330,20 @@ class VioPage(QWidget):
     def _set_live(self, on):
         self.live = on
         if on and self.results.t:
-            self.seek.emit(float(self.results.t[-1]))
+            self._seek_to(float(self.results.t[-1]))
 
     def _user_seek(self, t):
         self.live_check.setChecked(False)
-        self.seek.emit(t)
+        self._seek_to(t)
+
+    def _seek_to(self, t):
+        """Move the playhead to ``t``. The window owns a recorded log's timeline and
+        calls set_playhead back; a live source has no window timeline (its session
+        is not a log), so the page moves its own playhead."""
+        if self.is_live:
+            self.set_playhead(t)
+        else:
+            self.seek.emit(t)
 
     # -- playhead ------------------------------------------------------------------------
     def set_playhead(self, t):
@@ -955,7 +1406,7 @@ class VioPage(QWidget):
         run_cameras = getattr(self, "run_cameras", [])
         if cam.name not in run_cameras or not 0 <= row < len(cam):
             return None
-        period = float(np.median(np.diff(cam.times))) if len(cam) > 1 else 0.05
+        period = _frame_period(cam) or 0.05
         return self.results.tracks_at(
             run_cameras.index(cam.name),
             float(cam.times[row]),
@@ -975,7 +1426,8 @@ class VioPage(QWidget):
             return
         row = max(0, int(np.searchsorted(cam.times, t, side="right")) - 1)
         provider = self.provider_getter()
-        fps = 1.0 / float(np.median(np.diff(cam.times))) if len(cam) > 1 else 0.0
+        period = _frame_period(cam)
+        fps = 1.0 / period if period else 0.0
         image = None
         if provider is not None:
             provider.set_width(cam_index, view.width() * view.devicePixelRatioF())
@@ -1176,7 +1628,67 @@ class VioPage(QWidget):
         folder.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
+    # -- bag recording (live D455) -------------------------------------------------------
+    def toggle_recording(self):
+        if self.recorder is None:
+            self.start_recording()
+        else:
+            self.stop_recording()
+
+    def start_recording(self):
+        if self.recorder is not None or not self.is_live:
+            return
+        from .d455_direct import BagRecorder
+
+        path = BAG_FOLDER / ("d455_" + datetime.now().strftime("%Y%m%d_%H%M%S"))
+        try:
+            self.recorder = BagRecorder(path, self.log)
+        except Exception as error:
+            self.recorder = None
+            self.notify.emit(f"Recording failed: {error}", True)
+            return
+        self.record_button.setText("Stop recording · 0 s")
+        self.record_timer.start(1000)
+        cams = ", ".join(cam.name for cam in self.log.cameras)
+        self.notify.emit(f"Recording {cams} + IMU to {path}", False)
+
+    def _record_tick(self):
+        recorder = self.recorder
+        if recorder is None:
+            self.record_timer.stop()
+            return
+        if not recorder.running:  # the writer stopped on an error
+            self.stop_recording()
+            return
+        seconds = 0.0 if recorder.first is None else (recorder.last - recorder.first) * 1e-9
+        self.record_button.setText(f"Stop recording · {seconds:.0f} s")
+
+    def stop_recording(self):
+        recorder, self.recorder = self.recorder, None
+        self.record_timer.stop()
+        self.record_button.setText("Record bag")
+        if recorder is None:
+            return None
+        try:
+            summary = recorder.close()
+        except Exception as error:
+            self.notify.emit(f"Recording to {recorder.path} failed: {error}", True)
+            return None
+        if summary.get("failed"):
+            self.notify.emit(
+                f"Recording to {summary['path']} failed: {summary['failed']}. What was written is kept.",
+                True,
+            )
+        else:
+            imu = summary.get("imu_rate_hz", 0.0)
+            self.notify.emit(
+                f"Recorded {summary['duration_s']:.1f} s (IMU {imu:.0f} Hz) to {summary['path']}",
+                False,
+            )
+        return summary
+
     def shutdown(self):
+        self.stop_recording()
         if self.run is not None:
             self.run.stop()
             self.run = None

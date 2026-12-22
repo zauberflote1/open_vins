@@ -53,6 +53,9 @@
 #ifndef DISABLE_TRACK_KLT
 #include "track/TrackKLT.h"
 #endif
+#if OV_HAVE_LIBRETRACKCL
+#include "track/TrackLibreCL.h"
+#endif
 #if OV_HAVE_MODAL_FLOW
 #include "track/TrackOCL/TrackOCL.h"
 #if defined(__has_include)
@@ -104,6 +107,15 @@ int print_capabilities() {
 #if OV_HAVE_MODAL_FLOW
   trackers += std::string(trackers.empty() ? "" : ",") + "\"ocl\"";
 #endif
+  // LibreTrackCL is offered only when this machine has an OpenCL device it builds on.
+  std::string libre_device = "null";
+#if OV_HAVE_LIBRETRACKCL
+  try {
+    libre_device = "\"" + json_escape(libretrackcl::Device::open()->description()) + "\"";
+    trackers += std::string(trackers.empty() ? "" : ",") + "\"libretrackcl\"";
+  } catch (const std::exception &) {
+  }
+#endif
   trackers += std::string(trackers.empty() ? "" : ",") + "\"descriptor\"";
   std::string version = "null", runtime = "null";
 #ifdef OV_REPLAY_MODAL_FLOW_VERSION
@@ -117,9 +129,9 @@ int print_capabilities() {
     runtime = "\"" + json_escape(fn()) + "\"";
 #endif
   std::printf("{\"sensor_stream\":%u,\"vio_results\":%u,\"trackers\":[%s],\"modal_flow\":%s,"
-              "\"modal_flow_version\":%s,\"modal_flow_runtime_version\":%s}\n",
+              "\"modal_flow_version\":%s,\"modal_flow_runtime_version\":%s,\"libretrackcl_device\":%s}\n",
               kSensorVersion, kResultVersion, trackers.c_str(), OV_HAVE_MODAL_FLOW ? "true" : "false", version.c_str(),
-              runtime.c_str());
+              runtime.c_str(), libre_device.c_str());
   std::fflush(stdout);
   return 0;
 }
@@ -178,6 +190,10 @@ std::string tracker_name(const std::shared_ptr<ov_core::TrackBase> &tracker) {
 #if OV_HAVE_MODAL_FLOW
   if (std::dynamic_pointer_cast<ov_core::TrackOCL>(tracker))
     return "TrackOCL (OpenCL, libmodal-flow)";
+#endif
+#if OV_HAVE_LIBRETRACKCL
+  if (auto libre = std::dynamic_pointer_cast<ov_core::TrackLibreCL>(tracker)) // before TrackKLT, which it extends
+    return "LibreTrackCL (OpenCL, " + libre->device() + "; gyro prediction " + (libre->gyro_prediction() ? "on" : "off") + ")";
 #endif
 #ifndef DISABLE_TRACK_KLT
   if (std::dynamic_pointer_cast<ov_core::TrackKLT>(tracker))
@@ -246,10 +262,9 @@ public:
     sys_->prepare_camera_replay();
     sys_->set_camera_processed_callback(
         [this](const ov_core::CameraData &msg, bool processed) { return on_processed(msg, processed); });
-    results_.message(0, "tracker: " + tracker_name(sys_->get_track_feats()) +
-                            (params_.use_gpu && tracker_name(sys_->get_track_feats()).rfind("TrackOCL", 0) != 0
-                                 ? " (use_gpu requested, OpenCL unavailable in this build)"
-                                 : ""));
+    const std::string tracker = tracker_name(sys_->get_track_feats());
+    const bool on_gpu = tracker.rfind("TrackOCL", 0) == 0 || tracker.rfind("LibreTrackCL", 0) == 0;
+    results_.message(0, "tracker: " + tracker + (params_.use_gpu && !on_gpu ? " (use_gpu requested, no usable OpenCL tracker)" : ""));
     results_.message(0, "cameras: " + std::to_string(num_cameras_) +
                             (forced_sync_ ? ", forced sync" : ", asynchronous") +
                             (params_.use_stereo ? ", stereo" : ""));
@@ -311,12 +326,22 @@ public:
     sys_->finish_camera_replay();
 
     const double wall = std::chrono::duration<double>(Clock::now() - start_).count();
-    char summary[512];
+    // Why the ingest dropped frames: the camera buffer's reasons.
+    char reasons[200] = "";
+    if (ingest_dropped_ > 0) {
+      if (auto buffer = sys_->get_camera_buffer())
+        std::snprintf(reasons, sizeof(reasons),
+                      " (buffer: %llu full, %llu late, %llu future-stamped, %llu after finish, %llu unpaired)",
+                      (unsigned long long)buffer->count_drop_full(), (unsigned long long)buffer->count_drop_late(),
+                      (unsigned long long)buffer->count_drop_bogus(), (unsigned long long)buffer->count_drop_finished(),
+                      (unsigned long long)buffer->count_drop_unpaired());
+    }
+    char summary[768];
     std::snprintf(summary, sizeof(summary),
-                  "finished: %llu IMU, %llu frames pushed, %llu updates, %llu dropped by the ingest, %llu by "
+                  "finished: %llu IMU, %llu frames pushed, %llu updates, %llu dropped by the ingest%s, %llu by "
                   "track_frequency, %llu non-monotonic IMU; mean update %.2f ms; %.1f s wall%s",
                   (unsigned long long)imu_count_, (unsigned long long)frames_pushed_, (unsigned long long)updates_,
-                  (unsigned long long)ingest_dropped_, (unsigned long long)rate_dropped_,
+                  (unsigned long long)ingest_dropped_, reasons, (unsigned long long)rate_dropped_,
                   (unsigned long long)dropped_imu_, updates_ ? total_ms_ / updates_ : 0.0, wall,
                   sys_->initialized() ? "" : "; never initialized");
     results_.message(sys_->initialized() ? 0 : 1, summary);

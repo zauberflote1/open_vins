@@ -68,13 +68,45 @@ else ()
     zstudio_install_requirements(${CMAKE_INSTALL_LIBDIR}/${PROJECT_NAME})
 endif ()
 
+# ROS-free D455 source: a small root-capable helper that streams the camera to
+# zstudio's "D455 (direct)" transport over loopback. Built when librealsense is found.
+option(ZSTUDIO_BUILD_D455_BRIDGE "Build zstudio_d455_bridge when librealsense2 is available" ON)
+if (ZSTUDIO_BUILD_D455_BRIDGE)
+    find_package(realsense2 QUIET)
+    if (realsense2_FOUND)
+        include(GNUInstallDirs)
+        add_executable(zstudio_d455_bridge d455_bridge/zstudio_d455_bridge.cpp)
+        target_compile_features(zstudio_d455_bridge PRIVATE cxx_std_14)
+        target_link_libraries(zstudio_d455_bridge PRIVATE realsense2::realsense2)
+        install(TARGETS zstudio_d455_bridge DESTINATION ${CMAKE_INSTALL_BINDIR})
+        message(STATUS "zstudio: building zstudio_d455_bridge (librealsense ${realsense2_VERSION})")
+    else ()
+        message(STATUS "zstudio: librealsense2 not found, skipping zstudio_d455_bridge")
+    endif ()
+endif ()
+
 include(CTest)
 if (BUILD_TESTING)
     if (NOT Python3_EXECUTABLE)
         message(FATAL_ERROR "zstudio tests need a Python 3 interpreter")
     endif ()
+    # Checks the D455 bridge's RGB rectifier against OpenCV (header-only, no librealsense).
+    add_executable(zstudio_rectify_tool d455_bridge/tests/rectify_tool.cpp)
+    target_compile_features(zstudio_rectify_tool PRIVATE cxx_std_14)
+    # The D455 bridge's RGB brightness control law against simulated sensors.
+    add_executable(zstudio_brightness_test d455_bridge/tests/brightness_test.cpp)
+    target_compile_features(zstudio_brightness_test PRIVATE cxx_std_14)
+    add_test(NAME zstudio_d455_brightness COMMAND zstudio_brightness_test)
+    # The D455 bridge's gyroscope + accelerometer pairing (interpolate / copy).
+    add_executable(zstudio_imu_merge_test d455_bridge/tests/imu_merge_test.cpp)
+    target_compile_features(zstudio_imu_merge_test PRIVATE cxx_std_14)
+    add_test(NAME zstudio_d455_imu_merge COMMAND zstudio_imu_merge_test)
+    # The D455 bridge's send queue: a slow client gets whole frame sets from every stream.
+    add_executable(zstudio_outbox_test d455_bridge/tests/outbox_test.cpp)
+    target_compile_features(zstudio_outbox_test PRIVATE cxx_std_14)
+    add_test(NAME zstudio_d455_outbox COMMAND zstudio_outbox_test)
     add_test(NAME zstudio_contracts COMMAND ${Python3_EXECUTABLE} -m unittest discover
         -s ${CMAKE_CURRENT_SOURCE_DIR}/tests -p "test_*.py")
     set_tests_properties(zstudio_contracts PROPERTIES
-        ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/src;QT_QPA_PLATFORM=offscreen")
+        ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/src;QT_QPA_PLATFORM=offscreen;ZSTUDIO_RECTIFY_TOOL=$<TARGET_FILE:zstudio_rectify_tool>")
 endif ()

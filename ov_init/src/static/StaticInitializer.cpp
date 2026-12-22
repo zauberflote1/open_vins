@@ -21,9 +21,13 @@
  */
 
 #include "StaticInitializer.h"
+#include <algorithm>
+#include <cassert>
+#include <cmath>
 
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 #include "utils/helper.h"
 
@@ -166,6 +170,30 @@ bool StaticInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarianc
     return false;
   }
 
+  // The gyro bias is the still window's mean rate, so that window must not be turning: a hand-held
+  // camera passes the accelerometer test while turning slowly, and its rotation would become the bias
+  // (on a D455, 0.04 rad/s against a true 0.003, turning the estimate at 2 deg/s). Only slow rotation
+  // shifts the mean, so the rate is averaged over 0.25 s before its variation is measured: hand
+  // tremor and vibration average out of the mean and do not refuse a steady hand.
+  if (params.init_static_max_gyro_std > 0.0) {
+    const int n = (int)window_2to1.size();
+    const double span = window_2to1.back().timestamp - window_2to1.front().timestamp;
+    const int m = std::max(1, std::min(n, (int)std::lround(0.25 * (n - 1) / std::max(span, 1e-9))));
+    std::vector<Eigen::Vector3d> prefix(n + 1, Eigen::Vector3d::Zero());
+    for (int i = 0; i < n; ++i)
+      prefix[i + 1] = prefix[i] + window_2to1[i].wm;
+    const int k = n - m + 1; // moving averages of m samples
+    double w_var = 0.0;
+    for (int i = 0; i < k; ++i)
+      w_var += ((prefix[i + m] - prefix[i]) / m - w_avg_2to1).squaredNorm();
+    const double w_std = k > 1 ? std::sqrt(w_var / (k - 1)) : 0.0;
+    if (!(w_std <= params.init_static_max_gyro_std)) {
+      PRINT_INFO(YELLOW "[init-s]: not still: angular rate (0.25 s average) varies by %.3f rad/s > %.3f; hold the IMU still\n" RESET,
+                 w_std, params.init_static_max_gyro_std);
+      return false;
+    }
+  }
+
   // Check gravity in the corrected IMU frame. The legacy mounting reference is
   // raw -Z; transport it with A too so a pure body-gauge rotation cannot change
   // this acceptance decision. The angle and stationarity thresholds are unchanged.
@@ -175,10 +203,12 @@ bool StaticInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarianc
   // (legacy coupled behavior). See InertialInitializerOptions.h.
   double static_grav_max_angle =
       (params.init_static_gravity_max_angle >= 0.0) ? params.init_static_gravity_max_angle : params.init_gravity_max_angle;
-  Eigen::Vector3d a_corrected = a_avg_2to1;
+  // Gravity is the mean specific force less the known bias prior (zero unless configured).
+  const Eigen::Vector3d a_unbiased = a_avg_2to1 - params.init_static_bias_a;
+  Eigen::Vector3d a_corrected = a_unbiased;
   Eigen::Vector3d expected_gravity_dir(0, 0, -1);
   if (!identity_accel) {
-    a_corrected = A * a_avg_2to1;
+    a_corrected = A * a_unbiased;
     expected_gravity_dir = (A * expected_gravity_dir).eval();
   }
   if (!finite_matrix(a_corrected) || !finite_scalar(a_corrected.norm()) || !(a_corrected.norm() > 1e-12) ||
@@ -228,6 +258,8 @@ bool StaticInitializer::initialize(double &timestamp, Eigen::MatrixXd &covarianc
   covariance.block(0, 0, 3, 3) = std::pow(0.02, 2) * Eigen::Matrix3d::Identity(); // q
   covariance.block(3, 3, 3, 3) = std::pow(0.05, 2) * Eigen::Matrix3d::Identity(); // p
   covariance.block(6, 6, 3, 3) = std::pow(0.01, 2) * Eigen::Matrix3d::Identity(); // v (static)
+  if (params.init_static_sigma_ba > 0.0 && std::isfinite(params.init_static_sigma_ba))
+    covariance.block(12, 12, 3, 3) = std::pow(params.init_static_sigma_ba, 2) * Eigen::Matrix3d::Identity(); // ba
 
   // A VIO system has 4dof unobservable directions which can be arbitrarily picked.
   // This means that on startup, we can fix the yaw and position to be 100 percent known.

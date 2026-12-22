@@ -205,6 +205,113 @@ python3 zstudio/scripts/install_requirements.py   # once: missing Python deps ->
 ./zstudio/scripts/ov_log_inspector /path/log0005 --html
 ```
 
+### D455 without ROS (macOS, Linux)
+
+`zstudio_d455_bridge` streams a RealSense D455 to zstudio (the **RealSense
+D455** source, transport `D455 (direct)`) with no ROS installation. It is
+built with the standalone install when CMake finds librealsense2
+(`brew install librealsense`, or the `librealsense2-dev` package;
+`-DZSTUDIO_BUILD_D455_BRIDGE=OFF` skips it). On
+macOS the system UVC driver owns the camera's video interfaces, so only the
+bridge runs as root; zstudio connects as the user over loopback (port 47455):
+
+```bash
+sudo zstudio_d455_bridge          # RGB 640x480 @ 30 + IMU 400 Hz (--help, --list)
+zstudio --connect ~/.local/share/zstudio/config/d455_direct.json
+```
+
+The bridge is started once and keeps running. *Connect sensors → RealSense
+D455* chooses the cameras (RGB; infrared off, the left camera, or the pair), the IMU rates and sampling, and
+the brightness mode; zstudio sends them to the bridge each time it connects
+(a `CONFIG` record), the bridge restarts streaming with them and answers with
+what it applied. Settings it cannot apply are reported and the previous ones
+kept. The bridge's command-line options set the values it starts with.
+
+* **IMU.** Gyroscope 200 or 400 Hz (at least 200), accelerometer 100 or 200 Hz,
+  combined one of two ways, as realsense-ros's `unite_imu_method`:
+  *interpolate* (default) gives one sample per gyroscope stamp with the
+  accelerometer linearly interpolated to it, an evenly spaced stream at the
+  gyro rate; *copy* gives every gyroscope and accelerometer sample, each with
+  the other sensor's latest value (gyro + accelerometer rate, uneven).
+  `imu_merge.h` holds both, unit tested with interleaved streams
+  (`--gyro-fps`, `--accel-fps`, `--imu-method`). The bridge turns on
+  librealsense's motion correction, the IMU's factory scale, bias and axis
+  alignment, and says whether the camera offers it: uncorrected, a
+  percent-level accelerometer scale error turns into a bias that changes as
+  the camera turns. A missing or slower IMU is an error.
+* **Exposure.** The camera's auto-exposure stays off: at 30 fps it lets RGB
+  exposure grow to a whole frame (33 ms) and smears motion. RGB starts at
+  10 ms and the bridge keeps the image bright itself (`brightness.h`): gain
+  first, then exposure up to `--max-exposure-ms` (20 ms); a brighter scene
+  undoes that in reverse. Brightness matters as much as blur: replaying a
+  recorded session with its frames at a third of their brightness made the
+  estimate drift 2.3 m at rest instead of 6 mm, because noise in the dark
+  frames defeats the stillness check. The bridge prints the RGB exposure, gain
+  and image level every 10 s. `--fixed-exposure` or `--gain` hold RGB fixed;
+  `--auto-exposure` hands exposure back to the camera.
+* **Timestamps** are exposure centers, `stamp - exposure/2` (the relation the
+  ROS bridge measured from metadata), in every exposure mode: with each
+  frame's reported exposure when the camera sends it (RGB reports 100 us
+  units), else with the exposure the bridge set. Under the camera's
+  auto-exposure without that metadata they stay frame times, and a varying
+  exposure then moves the true image time by up to half a frame: on a
+  recording made that way, OpenVINS diverged whenever zero-velocity updates
+  stopped. When streaming starts the bridge prints each stream's clock and
+  stamp source, and zstudio shows them; a stream on *host arrival time* has no
+  camera timestamps and carries USB delay jitter.
+* **RGB** is rectified once in the bridge with its full plumb_bob model,
+  exactly as `ov_zcalib_realsense_bridge` does
+  (`initUndistortRectifyMap(K, D, I, K)`; checked against OpenCV in
+  `tests/test_d455_direct.py`), so both paths hand zcalib and OpenVINS the
+  same virtual pinhole camera. `--ir` adds the D4-rectified IR pair, `--left-ir`
+  the left IR camera alone. The pair needs a USB 3 link: over USB 2 the D455
+  offers no right IR. The bridge prints its link at start (and warns on USB 2),
+  zstudio names any requested camera it could not stream, and the bridge's
+  10 s report shows the IR brightness level (its exposure is fixed, the dot
+  projector off).
+* **Live VIO.** Once the bridge has delivered intrinsics, factory IMU
+  extrinsics and 3 s of IMU, the VIO page offers *Run VIO live*: the stream is
+  fed to `ov_msckf_replay` as it arrives, with the `d455` preset (the fork's
+  production estimator set, handheld ZUPT, D455 noise) as the default
+  template. ZUPT may engage whenever the camera is put down (a 1 px disparity
+  gate; on a recording ending in 19 s of rest it held the estimate to 6 mm).
+  The 3D path, the tracked features and the plots follow the newest estimate;
+  seeking leaves live follow. A live run that still diverges (over 10 m/s, or
+  10 m position sigma) is restarted automatically; each restart keeps its own
+  `trajectory_tum_restartN.txt` in the run folder. Every live run also keeps
+  its estimator log and, unless turned off under Advanced, exactly what the
+  estimator received (`input.ovss`, about 9 MB/s of video; the newest three
+  runs keep theirs), so a run can be repeated offline:
+  `ov_msckf_replay config/estimator_config.yaml --time-offset 1 < input.ovss`.
+* **Live calibration.** The Calibrate page's *Live D455* source runs
+  `ov_zcalibrate --stream`: the engine tracks the RGB camera with TrackKLT
+  (recording a replayable `d455_live_*.bin` session as it goes, identical to
+  what `ov_zcalib_track` writes) and feeds the session runner live, while the
+  page shows what to do — hold still, rotate about every axis, keep moving —
+  and zcalib's own excitation prompts. It finishes by itself when the
+  information target is met (or press *Finish & solve*), then solves, verifies
+  and commits as usual. By default the factory extrinsics seed the solve and
+  the time offset starts blind (*Start from*). `--replay` of the recorded
+  session with its `calibration_*.ov_zcalib.yaml` reproduces the live result.
+* **Recording.** *Record session* writes a standard ROS 2 bag in the
+  realsense-ros layout (`/camera/camera/color/image_rect`, `camera_info`,
+  `/camera/camera/imu`, `/tf_static` with the factory IMU→camera extrinsics)
+  plus a `<bag>.capture.json` provenance sidecar, then opens it: Inspect,
+  Calibrate and VIO replay work on it unchanged, here or on any ROS machine.
+* **Timing.** Stamps are librealsense global time (host clock); with manual
+  exposure they are exposure centers. OpenVINS (`calib_cam_timeoffset`, on in
+  `d455`) and zcalib still estimate the residual camera–IMU offset.
+* **Capturing.** Start *still* for 2–3 s, then move. Both consumers need that
+  order: OpenVINS initializes on the first motion after rest, and zcalib
+  takes its gyro-bias baseline from the still start before its bootstrap needs
+  rotation about every axis. Move smoothly, about a quarter turn per second
+  (1.5 rad/s or less); live calibration shows the measured rotation rate
+  against that. Fast rotation blurs frames until the tracker loses features:
+  a live session swept at 2.5-5.7 rad/s had 17 of its 19 windows rejected by
+  zcalib's seed gates. VIO's velocity error from such a gap also survives a
+  later stop (ZUPT holds position, not velocity). Calibrations need a minute
+  or more of motion.
+
 ### Dependencies
 
 Python requirements are listed in [`requirements.txt`](requirements.txt): numpy
@@ -309,9 +416,12 @@ and plots of position, velocity, biases, uncertainty, online extrinsic and
 time-offset calibration and update time all follow the shared playhead, so a
 finished run can be scrubbed. Divergence and never-initialized runs are
 reported. **Save trajectory** writes TUM format for `ov_eval`. The default
-tracker is CPU TrackKLT; an OpenCL TrackOCL option appears when the
-`ov_msckf_replay` found was built with libmodal-flow, which happens
-automatically whenever the build finds it
+tracker is CPU TrackKLT. An OpenCL LibreTrackCL option appears when the
+`ov_msckf_replay` found has an OpenCL device that builds its kernels (any
+OpenCL 1.2 GPU; [docs/libretrackcl.md](../docs/libretrackcl.md)), with a
+**Predict tracks from the gyro** checkbox. An OpenCL TrackOCL option appears
+when that binary was built with libmodal-flow, which happens automatically
+whenever the build finds it
 ([docs/opencl-host-harness.md](../docs/opencl-host-harness.md): any OpenCL ICD,
 no arm64 or VOXL toolchain).
 VIO needs `ov_msckf` built too: add it to the colcon command
@@ -336,6 +446,26 @@ a single VOXL camera can instead use the engine's own `--voxl` ingest
 frame's exposure; global-shutter sensors use a zero readout and rolling-shutter
 readouts are entered per camera. The run panel follows the engine's stages and
 output, and **Results** opens when it finishes.
+
+What the session may estimate (camera intrinsics, the IMU's scale and
+misalignment, the gyro g-sensitivity Tg) and what it starts from (factory,
+transform or recorded values versus earned from the data) are chosen on the
+page; Advanced adds the calibration weights, gravity, the live collection
+targets and Tg's precision ceiling. Together they are the calibrator profile,
+`ov_zcalib.yaml` as the VOXL server reads it: every run writes it beside its
+results and passes it to `ov_zcalibrate --config`, and a device's own file can
+be loaded, saved or previewed.
+
+A finished (DONE) calibration offers **Create VIO preset…**, on the run panel
+and on **Results**: a copy of a base preset (`d455` for a D455) with the
+calibration's intrinsics, `T_imu_cam`, `timeshift_cam_imu` and IMU chain (a
+calibrated chain is written in OpenVINS's `rpng` model, zcalib's own gauge),
+plus a `calibration.json` naming what was estimated and what kept its starting
+value. Presets are saved in the user's preset folder
+(`~/Library/Application Support/zstudio/presets`,
+`~/.local/share/zstudio/presets` on Linux, `$ZSTUDIO_PRESETS` overrides), which
+the VIO page searches first after `$OV_CONFIG_DIR`; choosing one there turns on
+*Use the preset's camera calibration*.
 
 Images decode on worker threads at the size they are displayed (RAW10/RAW12
 previews read only the packed high bits), and plots and the timeline redraw
